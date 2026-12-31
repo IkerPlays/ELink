@@ -34,6 +34,16 @@
     </div>
     <div class="card">
       <ul id="peers" class="list"></ul>
+      <p class="muted tip">Si Windows pregunta por el firewall, permite ELink en redes privadas.</p>
+    </div>
+    <div class="card">
+      <h3>Conectar por IP</h3>
+      <p class="muted">Si no aparece solo (router con aislamiento Wi‑Fi, VPN o firewall), escribe la IP del otro dispositivo. Mira la IP en Ajustes → Diagnóstico del otro equipo.</p>
+      <div class="row">
+        <input id="manualIp" placeholder="192.168.1.20" inputmode="decimal" autocomplete="off" />
+        <button id="addManual">Añadir</button>
+      </div>
+      <ul id="manualList" class="list"></ul>
     </div>
     <div class="card">
       <h3>Resumen</h3>
@@ -145,6 +155,12 @@
         </div>
       </div>
       <button id="saveSettings">Guardar cambios</button>
+    </div>
+    <div class="card">
+      <h3>Diagnóstico de red</h3>
+      <p class="muted">Úsalo si los dispositivos no se encuentran. Copia el texto y envíalo.</p>
+      <button class="ghost small" id="diagBtn">Ver estado de la red</button>
+      <pre id="diagOut" class="diag" hidden></pre>
     </div>
 
     <div class="card">

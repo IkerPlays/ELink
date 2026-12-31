@@ -53,12 +53,33 @@ class ElinkPlugin(private val activity: Activity) : Plugin(activity) {
     /** Abre la pantalla de Ajustes para conceder el acceso a todos los archivos. */
     @Command
     fun requestAllFilesAccess(invoke: Invoke) {
-        val intent = Intent(
-            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-            Uri.parse("package:" + activity.packageName)
+        val candidates = mutableListOf<Intent>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            candidates.add(
+                Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + activity.packageName)
+                )
+            )
+            candidates.add(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+        }
+        candidates.add(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + activity.packageName)
+            )
         )
-        activity.startActivity(intent)
-        invoke.resolve()
+        // Algunos fabricantes no tienen cada pantalla: probamos en orden hasta que una abra.
+        for (intent in candidates) {
+            try {
+                activity.startActivity(intent)
+                invoke.resolve()
+                return
+            } catch (e: Exception) {
+                // siguiente candidato
+            }
+        }
+        invoke.reject("No se pudo abrir los ajustes. Ve a Ajustes → Apps → ELink → Permisos.")
     }
 
     /** Descarga el APK (en segundo plano) y abre el popup de instalación del sistema. */

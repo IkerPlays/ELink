@@ -255,3 +255,18 @@ button.icon-btn {
   background: linear-gradient(90deg, #6d8cff, #7ee0b5);
   transition: width 0.2s ease;
 }
+
+/* ---- conexión por IP, diagnóstico y consejos ---- */
+.row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.row input { flex: 1; min-width: 0; }
+.tip { margin: 10px 0 0; font-size: 0.9em; }
+.diag {
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.35);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 0.85em;
+}
+.diag[hidden] { display: none; }

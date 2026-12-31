@@ -241,14 +241,81 @@ $("sharePick").onclick = async () => {
 };
 
 async function checkStorage() {
-  const ok = await call("storage_access_status");
-  state.storageOk = ok !== false;
-  $("storageBanner").hidden = state.storageOk || !state.isMobile;
+  // Si la consulta falla en Android, se asume que falta el permiso (antes se ocultaba el aviso).
+  const ok = await invoke("storage_access_status").catch(() => null);
+  state.storageOk = !state.isMobile || ok === true;
+  $("storageBanner").hidden = state.storageOk;
 }
 
 $("grantStorage").onclick = async () => {
-  await call("request_storage_access");
-  toast("Activa el acceso a todos los archivos y vuelve a ELink");
+  const go = await confirmBox(
+    "Permitir acceso a archivos",
+    "Se abrirán los ajustes de Android. Busca ELink, entra en «Permitir gestión de todos los archivos» y actívalo. Después vuelve a ELink.",
+    "Abrir ajustes"
+  );
+  if (!go) return;
+  const ok = await call("request_storage_access");
+  if (ok !== undefined) toast("Activa el permiso y vuelve a ELink");
+};
+
+// ---------- conexión por IP y diagnóstico ----------
+
+function renderManual() {
+  const ul = $("manualList");
+  ul.innerHTML = "";
+  const list = (state.settings && state.settings.manual_peers) || [];
+  if (!list.length) {
+    ul.appendChild(el("li", "No hay dispositivos añadidos por IP.", "muted"));
+    return;
+  }
+  list.forEach((addr) => {
+    const li = el("li", "", "pair");
+    const info = el("div", "", "info");
+    info.append(el("strong", addr));
+    const rm = el("button", "Quitar", "small ghost");
+    rm.onclick = async () => {
+      const ok = await call("remove_manual_peer", { addr });
+      if (ok === undefined) return;
+      state.settings.manual_peers = state.settings.manual_peers.filter((a) => a !== addr);
+      renderManual();
+      refreshPeers();
+    };
+    const acts = el("div", "", "acts");
+    acts.append(rm);
+    li.append(info, acts);
+    ul.appendChild(li);
+  });
+}
+
+$("addManual").onclick = async () => {
+  const v = $("manualIp").value.trim();
+  if (!v) return toast("Escribe una IP", "err");
+  const p = await call("add_manual_peer", { addr: v });
+  if (!p) return;
+  $("manualIp").value = "";
+  toast(`Conectado con ${p.name}`, "ok");
+  state.settings = (await call("get_settings")) || state.settings;
+  renderManual();
+  refreshPeers();
+};
+
+$("manualIp").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("addManual").click();
+});
+
+$("diagBtn").onclick = async () => {
+  const d = await call("diagnostics");
+  if (!d) return;
+  const out = $("diagOut");
+  out.hidden = false;
+  out.textContent = [
+    `Nombre: ${d.device_name}`,
+    `ID: ${d.device_id}`,
+    `IPs de este equipo: ${d.local_ips.join(", ") || "ninguna (¿sin Wi‑Fi?)"}`,
+    `Servidor de archivos (TCP ${d.api_port}): ${d.api_listening ? "OK" : "NO ESCUCHA: otra app usa el puerto o el firewall lo bloquea"}`,
+    `Descubrimiento (UDP ${d.discovery_port}): ${d.discovery_listening ? "OK" : "NO ESCUCHA: el firewall lo bloquea o el puerto está ocupado"}`,
+    `Dispositivos vistos ahora: ${d.peers_seen}`,
+  ].join("\n");
 };
 
 window.addEventListener("focus", checkStorage);
@@ -659,6 +726,7 @@ $("addPair").onclick = async () => {
 
 async function init() {
   await loadSettings();
+  renderManual();
   const v = await call("app_version");
   if (v) {
     $("versionText").textContent = v;

@@ -1,7 +1,11 @@
 use std::{
     collections::{BTreeSet, HashMap},
+    net::Ipv4Addr,
     path::{Component, Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -51,6 +55,9 @@ pub struct Settings {
     /// Carpeta del dispositivo que se expone a los demás (ruta absoluta).
     pub share_root: String,
     pub pairs: Vec<SyncPair>,
+    /// Dispositivos añadidos a mano por IP ("192.168.1.20" o "192.168.1.20:47821").
+    #[serde(default)]
+    pub manual_peers: Vec<String>,
 }
 
 /// Carpeta local ⇄ carpeta (relativa a la compartida) de un peer.
@@ -127,6 +134,9 @@ pub struct Shared {
     /// Evita que dos syncs (manual + automática) corran a la vez.
     pub sync_lock: tokio::sync::Mutex<()>,
     pub app: tauri::AppHandle,
+    /// Estado de los sockets, para el diagnóstico.
+    pub api_ok: AtomicBool,
+    pub disc_ok: AtomicBool,
 }
 
 // ---------------------------------------------------------------------------
@@ -515,8 +525,23 @@ async fn api_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Serialize, Deserialize)]
+struct InfoResp {
+    id: String,
+    name: String,
+}
+
+/// Identidad pública (sin datos sensibles) para conectar por IP.
+async fn api_info(AState(s): AState<Arc<Shared>>) -> Json<InfoResp> {
+    Json(InfoResp {
+        id: s.id.clone(),
+        name: s.settings.read().unwrap().device_name.clone(),
+    })
+}
+
 fn router(state: Arc<Shared>) -> Router {
     Router::new()
+        .route("/api/info", get(api_info))
         .route("/api/list", get(api_list))
         .route("/api/manifest", get(api_manifest))
         .route(
@@ -536,12 +561,51 @@ async fn run_server(s: Arc<Shared>) {
             return;
         }
     };
+    s.api_ok.store(true, Ordering::SeqCst);
     let _ = axum::serve(listener, router(s)).await;
 }
 
 // ---------------------------------------------------------------------------
 // Descubrimiento en la LAN (beacons UDP por broadcast)
 // ---------------------------------------------------------------------------
+
+/// Direcciones de broadcast de cada interfaz IPv4 (en Windows con VPN o
+/// adaptadores virtuales, 255.255.255.255 sale por la interfaz equivocada).
+fn broadcast_targets() -> Vec<Ipv4Addr> {
+    let mut v = vec![Ipv4Addr::BROADCAST];
+    if let Ok(ifs) = if_addrs::get_if_addrs() {
+        for i in ifs {
+            if let if_addrs::IfAddr::V4(a) = i.addr {
+                if a.ip.is_loopback() {
+                    continue;
+                }
+                if let Some(b) = a.broadcast {
+                    if !v.contains(&b) {
+                        v.push(b);
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+/// IPs IPv4 de este equipo (para el diagnóstico).
+fn local_ipv4() -> Vec<String> {
+    let mut v: Vec<String> = if_addrs::get_if_addrs()
+        .map(|ifs| {
+            ifs.into_iter()
+                .filter_map(|i| match i.addr {
+                    if_addrs::IfAddr::V4(a) if !a.ip.is_loopback() => Some(a.ip.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v.dedup();
+    v
+}
 
 async fn run_discovery(s: Arc<Shared>) {
     let sock = match UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)).await {
@@ -554,6 +618,7 @@ async fn run_discovery(s: Arc<Shared>) {
     if sock.set_broadcast(true).is_err() {
         return;
     }
+    s.disc_ok.store(true, Ordering::SeqCst);
     let sock = Arc::new(sock);
 
     let sender = sock.clone();
@@ -568,9 +633,9 @@ async fn run_discovery(s: Arc<Shared>) {
                 port: API_PORT,
             })
             .unwrap_or_default();
-            let _ = sender
-                .send_to(&beacon, ("255.255.255.255", DISCOVERY_PORT))
-                .await;
+            for target in broadcast_targets() {
+                let _ = sender.send_to(&beacon, (target, DISCOVERY_PORT)).await;
+            }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
@@ -595,6 +660,69 @@ async fn run_discovery(s: Arc<Shared>) {
         };
         s.peers.write().unwrap().insert(b.id, peer);
     }
+}
+
+/// Valida "IP" o "IP:puerto" (IPv4). Sin puerto usa el puerto por defecto.
+fn parse_manual(s: &str) -> Result<(String, u16), String> {
+    let t = s.trim();
+    let (ip, port) = match t.split_once(':') {
+        Some((ip, p)) => (
+            ip.trim(),
+            p.trim()
+                .parse::<u16>()
+                .map_err(|_| "El puerto no es válido".to_string())?,
+        ),
+        None => (t, API_PORT),
+    };
+    ip.parse::<Ipv4Addr>()
+        .map_err(|_| "Escribe una IP válida, por ejemplo 192.168.1.20".to_string())?;
+    Ok((ip.to_string(), port))
+}
+
+async fn probe(ip: &str, port: u16) -> Option<InfoResp> {
+    let c = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    c.get(format!("http://{ip}:{port}/api/info"))
+        .send()
+        .await
+        .ok()?
+        .json::<InfoResp>()
+        .await
+        .ok()
+}
+
+/// Sondea cada IP manual cada 5 s y la mantiene en la lista mientras responda.
+async fn run_manual_probe(s: Arc<Shared>) {
+    loop {
+        let list = s.settings.read().unwrap().manual_peers.clone();
+        for addr in list {
+            let Ok((ip, port)) = parse_manual(&addr) else {
+                continue;
+            };
+            if let Some(info) = probe(&ip, port).await {
+                if info.id == s.id {
+                    continue;
+                }
+                let peer = Peer {
+                    id: info.id.clone(),
+                    name: info.name,
+                    ip,
+                    port,
+                    seen: now(),
+                };
+                s.peers.write().unwrap().insert(info.id, peer);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+fn persist(s: &Shared) -> Result<(), String> {
+    let st = s.settings.read().unwrap().clone();
+    let json = serde_json::to_string_pretty(&st).map_err(err)?;
+    std::fs::write(&s.config_path, json).map_err(err)
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +1114,96 @@ fn save_settings(state: State<'_, Arc<Shared>>, settings: Settings) -> Result<()
     Ok(())
 }
 
+/// Conecta con otro dispositivo escribiendo su IP (sin depender del broadcast).
+#[tauri::command]
+async fn add_manual_peer(state: State<'_, Arc<Shared>>, addr: String) -> Result<Peer, String> {
+    let (ip, port) = parse_manual(&addr)?;
+    let info = probe(&ip, port).await.ok_or_else(|| {
+        format!(
+            "No hay ELink en {ip}:{port}. Comprueba que la app está abierta en ese equipo y que el firewall (Windows) permite ELink en redes privadas."
+        )
+    })?;
+    if info.id == state.id {
+        return Err("Esa IP es este mismo dispositivo".into());
+    }
+    let key = format!("{ip}:{port}");
+    {
+        let mut st = state.settings.write().unwrap();
+        if !st.manual_peers.contains(&key) {
+            st.manual_peers.push(key);
+        }
+    }
+    persist(&state)?;
+    let peer = Peer {
+        id: info.id.clone(),
+        name: info.name,
+        ip,
+        port,
+        seen: now(),
+    };
+    state
+        .peers
+        .write()
+        .unwrap()
+        .insert(info.id, peer.clone());
+    Ok(peer)
+}
+
+#[tauri::command]
+fn remove_manual_peer(state: State<'_, Arc<Shared>>, addr: String) -> Result<(), String> {
+    let (ip, port) = parse_manual(&addr)?;
+    {
+        let mut st = state.settings.write().unwrap();
+        st.manual_peers
+            .retain(|a| parse_manual(a).map_or(true, |(i, p)| !(i == ip && p == port)));
+    }
+    state
+        .peers
+        .write()
+        .unwrap()
+        .retain(|_, p| !(p.ip == ip && p.port == port));
+    persist(&state)
+}
+
+#[derive(Serialize)]
+pub struct Diagnostics {
+    device_id: String,
+    device_name: String,
+    local_ips: Vec<String>,
+    api_port: u16,
+    api_listening: bool,
+    discovery_port: u16,
+    discovery_listening: bool,
+    peers_seen: usize,
+}
+
+/// Estado de red para que el usuario (o yo) vea qué falla.
+#[tauri::command]
+fn diagnostics(state: State<'_, Arc<Shared>>) -> Diagnostics {
+    Diagnostics {
+        device_id: state.id.clone(),
+        device_name: state.settings.read().unwrap().device_name.clone(),
+        local_ips: local_ipv4(),
+        api_port: API_PORT,
+        api_listening: state.api_ok.load(Ordering::SeqCst),
+        discovery_port: DISCOVERY_PORT,
+        discovery_listening: state.disc_ok.load(Ordering::SeqCst),
+        peers_seen: list_peers_inner(&state).len(),
+    }
+}
+
+fn list_peers_inner(state: &Shared) -> Vec<Peer> {
+    let n = now();
+    state
+        .peers
+        .read()
+        .unwrap()
+        .values()
+        .filter(|p| n.saturating_sub(p.seen) <= PEER_TIMEOUT_SECS)
+        .cloned()
+        .collect()
+}
+
 #[tauri::command]
 fn list_peers(state: State<'_, Arc<Shared>>) -> Vec<Peer> {
     let n = now();
@@ -1319,11 +1537,14 @@ pub fn run() {
                 peers: RwLock::new(HashMap::new()),
                 sync_lock: tokio::sync::Mutex::new(()),
                 app: app.handle().clone(),
+                api_ok: AtomicBool::new(false),
+                disc_ok: AtomicBool::new(false),
             });
 
             app.manage(shared.clone());
             tauri::async_runtime::spawn(run_discovery(shared.clone()));
             tauri::async_runtime::spawn(run_server(shared.clone()));
+            tauri::async_runtime::spawn(run_manual_probe(shared.clone()));
             tauri::async_runtime::spawn(auto_sync(shared));
             Ok(())
         })
@@ -1331,6 +1552,9 @@ pub fn run() {
             get_settings,
             save_settings,
             list_peers,
+            add_manual_peer,
+            remove_manual_peer,
+            diagnostics,
             remote_list,
             upload_file,
             download_file,
