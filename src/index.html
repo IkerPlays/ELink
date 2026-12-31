@@ -25,6 +25,13 @@
       <h2>Tus dispositivos</h2>
       <p class="muted">Mismo Wi‑Fi, misma clave de emparejamiento. Aparecen aquí solos.</p>
     </div>
+    <div id="updateBanner" class="banner" hidden>
+      <div>
+        <strong id="updateBannerText">Hay una nueva versión</strong>
+        <p>Ve a Ajustes → Actualizaciones para instalarla.</p>
+      </div>
+      <button id="updateBannerBtn">Ver</button>
+    </div>
     <div id="storageBanner" class="banner warn" hidden>
       <div>
         <strong>Falta el acceso a todos los archivos</strong>
@@ -143,7 +150,8 @@
       </label>
       <label class="field">Clave de emparejamiento
         <div class="pick-row">
-          <input id="token" />
+          <input id="token" type="password" autocomplete="off" spellcheck="false" />
+          <button class="ghost small" id="toggleToken" type="button">Mostrar</button>
           <button class="ghost small" id="copyToken">Copiar</button>
         </div>
       </label>

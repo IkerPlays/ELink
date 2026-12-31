@@ -270,3 +270,7 @@ button.icon-btn {
   font-size: 0.85em;
 }
 .diag[hidden] { display: none; }
+
+/* ---- aviso de nueva versión ---- */
+#updateBanner { margin-bottom: 12px; }
+#updateBanner:not([hidden]) { display: flex; }

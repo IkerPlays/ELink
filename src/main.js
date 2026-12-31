@@ -353,6 +353,26 @@ $("checkUpdate").onclick = async () => {
   }
 };
 
+// Comprobación silenciosa al arrancar: avisa con un banner si hay versión nueva.
+async function silentUpdateCheck() {
+  const v = await invoke("check_update").catch(() => null);
+  if (!v) return;
+  $("updateBannerText").textContent = `Hay una nueva versión: v${v}`;
+  $("updateBanner").hidden = false;
+}
+
+$("updateBannerBtn").onclick = () => {
+  showTab("settings");
+  $("checkUpdate").click();
+};
+
+$("toggleToken").onclick = () => {
+  const input = $("token");
+  const show = input.type === "password";
+  input.type = show ? "text" : "password";
+  $("toggleToken").textContent = show ? "Ocultar" : "Mostrar";
+};
+
 $("updateBtn").onclick = async () => {
   const ok = await confirmBox(
     "Actualizar ELink",
@@ -743,6 +763,7 @@ async function init() {
   await loadSettings();
   renderManual();
   await ensureLocalNetwork();
+  silentUpdateCheck();
   const v = await call("app_version");
   if (v) {
     $("versionText").textContent = v;

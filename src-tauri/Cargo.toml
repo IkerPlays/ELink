@@ -1,6 +1,6 @@
 [package]
 name = "elink"
-version = "0.3.4"
+version = "0.3.5"
 description = "ELink: comparte y sincroniza archivos entre tu PC y tu Android en la misma red"
 authors = ["IkerPlays"]
 edition = "2021"
