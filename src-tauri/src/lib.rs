@@ -94,6 +94,8 @@ pub struct Shared {
     pub settings: RwLock<Settings>,
     pub config_path: PathBuf,
     pub peers: RwLock<HashMap<String, Peer>>,
+    /// Evita que dos syncs (manual + automática) corran a la vez.
+    pub sync_lock: tokio::sync::Mutex<()>,
 }
 
 // ---------------------------------------------------------------------------
@@ -600,6 +602,7 @@ async fn sync_pair_inner(s: &Shared, pair: &SyncPair) -> Result<SyncReport, Stri
 async fn auto_sync(s: Arc<Shared>) {
     loop {
         tokio::time::sleep(Duration::from_secs(SYNC_INTERVAL_SECS)).await;
+        let _guard = s.sync_lock.lock().await;
         let pairs = s.settings.read().unwrap().pairs.clone();
         for p in pairs {
             let _ = sync_pair_inner(&s, &p).await;
@@ -744,7 +747,89 @@ async fn sync_now(state: State<'_, Arc<Shared>>, index: usize) -> Result<SyncRep
         .get(index)
         .cloned()
         .ok_or("Par no encontrado")?;
+    let _guard = state.sync_lock.lock().await;
     sync_pair_inner(&state, &pair).await
+}
+
+/// Ruta de la carpeta elegida en el selector. En escritorio usa el diálogo nativo.
+#[cfg(desktop)]
+#[tauri::command]
+async fn choose_folder(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let a = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || a.dialog().file().blocking_pick_folder())
+        .await
+        .map_err(err)?;
+    match picked {
+        Some(p) => p
+            .into_path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .map_err(err),
+        None => Err("Selección cancelada".into()),
+    }
+}
+
+/// En Android usa el selector del sistema y convierte la URI en ruta real.
+#[cfg(mobile)]
+#[tauri::command]
+async fn choose_folder(app: tauri::AppHandle) -> Result<String, String> {
+    let a = app.clone();
+    let uri = tauri::async_runtime::spawn_blocking(move || tauri_plugin_elink::pick_folder(&a))
+        .await
+        .map_err(err)??;
+    tree_uri_to_path(&uri)
+}
+
+/// Convierte content://…/tree/primary%3ADocuments%2FELink en /storage/emulated/0/Documents/ELink.
+/// Solo funciona para almacenamiento principal o tarjetas SD con acceso a todos los archivos.
+#[cfg_attr(desktop, allow(dead_code))]
+fn tree_uri_to_path(uri: &str) -> Result<String, String> {
+    let encoded = uri
+        .split("/tree/")
+        .nth(1)
+        .ok_or("La carpeta elegida no es válida")?;
+    let decoded = encoded
+        .replace("%3A", ":")
+        .replace("%3a", ":")
+        .replace("%2F", "/")
+        .replace("%2f", "/")
+        .replace("%20", " ");
+    let (volume, rel) = decoded
+        .split_once(':')
+        .ok_or("Elige una carpeta del almacenamiento del teléfono o de la SD")?;
+    if volume.starts_with("raw") || volume.contains('.') {
+        return Err("Esa carpeta no se puede usar; elige una del almacenamiento del teléfono".into());
+    }
+    let base = if volume == "primary" {
+        "/storage/emulated/0".to_string()
+    } else {
+        format!("/storage/{volume}")
+    };
+    Ok(if rel.is_empty() {
+        base
+    } else {
+        format!("{}/{}", base, rel.trim_matches('/'))
+    })
+}
+
+#[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn default_local_dir(state: State<'_, Arc<Shared>>) -> String {
+    root_of(&state)
+}
+
+#[tauri::command]
+fn storage_access_status(app: tauri::AppHandle) -> Result<bool, String> {
+    tauri_plugin_elink::has_all_files_access(&app)
+}
+
+#[tauri::command]
+fn request_storage_access(app: tauri::AppHandle) -> Result<(), String> {
+    tauri_plugin_elink::request_all_files_access(&app)
 }
 
 #[cfg(desktop)]
@@ -781,16 +866,57 @@ async fn install_update(app: tauri::AppHandle) -> Result<String, String> {
     Ok(version)
 }
 
+/// Android: consulta la última release de GitHub y compara versiones.
 #[cfg(mobile)]
-#[tauri::command]
-fn check_update() -> Result<Option<String>, String> {
-    Err("En Android las actualizaciones se instalan con un APK nuevo".into())
+async fn latest_android_release() -> Result<Option<(String, String)>, String> {
+    let resp = client()
+        .get("https://api.github.com/repos/IkerPlays/ELink/releases/latest")
+        .header(reqwest::header::USER_AGENT, "ELink-Android")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(err)?;
+    let rel: serde_json::Value = ok(resp).await?.json().await.map_err(err)?;
+    let tag = rel["tag_name"].as_str().ok_or("La release no tiene tag")?;
+    let version = tag.trim_start_matches('v').to_string();
+    if !is_newer(&version, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    let url = rel["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets.iter().find(|a| {
+                a["name"].as_str().map_or(false, |n| n.ends_with("-android.apk"))
+            })
+        })
+        .and_then(|a| a["browser_download_url"].as_str())
+        .ok_or("La release no tiene APK de Android")?;
+    Ok(Some((version, url.to_string())))
+}
+
+#[cfg(mobile)]
+fn is_newer(a: &str, b: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> { s.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    parse(a) > parse(b)
 }
 
 #[cfg(mobile)]
 #[tauri::command]
-fn install_update() -> Result<String, String> {
-    Err("En Android las actualizaciones se instalan con un APK nuevo".into())
+async fn check_update(_app: tauri::AppHandle) -> Result<Option<String>, String> {
+    Ok(latest_android_release().await?.map(|(v, _)| v))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<String, String> {
+    let Some((version, url)) = latest_android_release().await? else {
+        return Ok("Ya tienes la última versión".into());
+    };
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || tauri_plugin_elink::install_apk(&a, &url))
+        .await
+        .map_err(err)??;
+    Ok(version)
 }
 
 // ---------------------------------------------------------------------------
@@ -807,9 +933,13 @@ fn default_name() -> String {
 pub fn run() {
     let mut builder = tauri::Builder::default();
 
+    builder = builder.plugin(tauri_plugin_elink::init());
+
     #[cfg(desktop)]
     {
-        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+        builder = builder
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .plugin(tauri_plugin_dialog::init());
     }
 
     builder
@@ -839,6 +969,7 @@ pub fn run() {
                 settings: RwLock::new(settings),
                 config_path,
                 peers: RwLock::new(HashMap::new()),
+                sync_lock: tokio::sync::Mutex::new(()),
             });
 
             app.manage(shared.clone());
@@ -859,6 +990,11 @@ pub fn run() {
             local_list,
             local_delete,
             sync_now,
+            choose_folder,
+            app_version,
+            default_local_dir,
+            storage_access_status,
+            request_storage_access,
             check_update,
             install_update,
         ])

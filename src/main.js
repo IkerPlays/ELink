@@ -4,32 +4,49 @@ const $ = (id) => document.getElementById(id);
 const state = {
   settings: null,
   peers: [],
-  peerId: null,
-  remotePath: "",
-  selected: null,
+  peersKey: "",
+  peerId: "",
+  local: { path: "" },
+  remote: { path: "" },
+  sel: null, // { side: "local" | "remote", name, path, isDir }
+  pairLocal: "",
+  shareRootPending: null,
+  storageOk: true,
+  isMobile: /android|iphone|ipad/i.test(navigator.userAgent),
 };
 
 // ---------- utilidades ----------
 
 function el(tag, text, cls) {
   const n = document.createElement(tag);
-  if (text !== undefined) n.textContent = text;
+  if (text !== undefined && text !== null) n.textContent = text;
   if (cls) n.className = cls;
   return n;
 }
 
-function toast(msg) {
-  $("status").textContent = msg;
+let toastTimer = null;
+function toast(msg, kind = "") {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "toast " + kind;
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), 3800);
 }
 
-async function attempt(label, fn) {
-  toast(label + "…");
+function errText(e) {
+  return typeof e === "string" ? e : (e && e.message) || String(e);
+}
+
+/** Llama a un comando y muestra el resultado. Devuelve undefined si falla. */
+async function call(cmd, args, okMsg) {
   try {
-    const r = await fn();
-    toast("✔ " + label);
+    const r = await invoke(cmd, args);
+    if (okMsg) toast(okMsg, "ok");
     return r;
   } catch (e) {
-    toast("✖ " + label + ": " + e);
+    const msg = errText(e);
+    if (!/cancel/i.test(msg)) toast(msg, "err");
     return undefined;
   }
 }
@@ -42,11 +59,25 @@ function fmtSize(n) {
 }
 
 function fmtDate(s) {
-  return s ? new Date(s * 1000).toLocaleString() : "—";
+  if (!s) return "";
+  const d = new Date(s * 1000);
+  return d.toLocaleDateString() + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 function joinRel(a, b) {
   return a ? `${a}/${b}` : b;
+}
+
+function joinLocal(dir, name) {
+  const sep = dir.includes("\\") ? "\\" : "/";
+  return dir.replace(/[\\/]+$/, "") + sep + name;
+}
+
+function parentLocal(p) {
+  const m = p.match(/^(.*)[\\/][^\\/]*$/);
+  if (!m) return p;
+  if (m[1] === "") return "/";
+  return m[1];
 }
 
 function parentRel(p) {
@@ -58,249 +89,533 @@ function baseName(p) {
   return p.split(/[\\/]/).pop();
 }
 
-function joinLocal(dir, name) {
-  const sep = dir.includes("\\") ? "\\" : "/";
-  return dir.replace(/[\\/]+$/, "") + sep + name;
-}
-
 function peerName(id) {
   const p = state.peers.find((x) => x.id === id);
-  return p ? p.name : "(sin conexión)";
+  return p ? p.name : "sin conexión";
 }
+
+// ---------- modales ----------
+
+function confirmBox(title, body, okText = "Aceptar", danger = false) {
+  return new Promise((resolve) => {
+    $("modalTitle").textContent = title;
+    $("modalBody").textContent = body;
+    const ok = $("modalOk");
+    ok.textContent = okText;
+    ok.className = danger ? "danger" : "";
+    $("modal").hidden = false;
+    const done = (v) => {
+      $("modal").hidden = true;
+      ok.onclick = null;
+      $("modalCancel").onclick = null;
+      resolve(v);
+    };
+    ok.onclick = () => done(true);
+    $("modalCancel").onclick = () => done(false);
+  });
+}
+
+// ---------- tutorial ----------
+
+const STEPS = [
+  {
+    icon: "📶",
+    title: "Misma red, dos dispositivos",
+    text: "Instala ELink en tu PC y en tu Android, y conéctalos al mismo Wi‑Fi. Se encuentran solos.",
+  },
+  {
+    icon: "🔑",
+    title: "Misma clave",
+    text: "En Ajustes → Clave de emparejamiento pon la misma clave en los dos. Puedes copiarla con el botón Copiar.",
+  },
+  {
+    icon: "📁",
+    title: "Elige carpetas con el selector",
+    text: "En Android se abre el selector de carpetas del sistema. Para sincronizar hace falta el acceso a todos los archivos: el aviso de Inicio te lleva a ese permiso.",
+  },
+  {
+    icon: "↔️",
+    title: "Copia y mueve archivos",
+    text: "En Archivos ves tu carpeta y la del otro dispositivo. Selecciona un archivo y pulsa Enviar o Traer. Activa Mover si quieres que el original se borre.",
+  },
+  {
+    icon: "🔄",
+    title: "Sincronización automática",
+    text: "En Sync añade pares de carpetas. Se sincronizan solas cada 30 s mientras ambos estén encendidos. Gana el archivo más reciente.",
+  },
+];
+
+let stepIndex = 0;
+
+function renderStep() {
+  const s = STEPS[stepIndex];
+  $("stepIcon").textContent = s.icon;
+  $("stepTitle").textContent = s.title;
+  $("stepText").textContent = s.text;
+  const dots = $("stepDots");
+  dots.innerHTML = "";
+  STEPS.forEach((_, i) => dots.appendChild(el("i", "", i === stepIndex ? "on" : "")));
+  $("tutPrev").style.visibility = stepIndex === 0 ? "hidden" : "visible";
+  $("tutNext").textContent = stepIndex === STEPS.length - 1 ? "Empezar" : "Siguiente";
+}
+
+function openTutorial() {
+  stepIndex = 0;
+  renderStep();
+  $("tutorial").hidden = false;
+}
+
+function closeTutorial() {
+  $("tutorial").hidden = true;
+  localStorage.setItem("elink.tutorialDone", "1");
+}
+
+$("tutNext").onclick = () => {
+  if (stepIndex === STEPS.length - 1) return closeTutorial();
+  stepIndex++;
+  renderStep();
+};
+$("tutPrev").onclick = () => {
+  if (stepIndex > 0) stepIndex--;
+  renderStep();
+};
+$("tutSkip").onclick = closeTutorial;
+$("openHelp").onclick = openTutorial;
+$("openHelp2").onclick = openTutorial;
+
+// ---------- pestañas ----------
+
+function showTab(name) {
+  document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
+  document.querySelectorAll(".tabbtn").forEach((b) => b.classList.toggle("active", b.dataset.go === name));
+  window.scrollTo({ top: 0 });
+}
+
+document.querySelectorAll(".tabbtn").forEach((b) => (b.onclick = () => showTab(b.dataset.go)));
 
 // ---------- ajustes ----------
 
 async function loadSettings() {
-  state.settings = await invoke("get_settings");
+  state.settings = await call("get_settings");
+  if (!state.settings) return;
   $("deviceName").value = state.settings.device_name;
   $("token").value = state.settings.token;
-  $("shareRoot").value = state.settings.share_root;
+  $("shareShow").textContent = state.settings.share_root || "—";
+  state.shareRootPending = null;
   renderPairs();
 }
 
-$("saveSettings").onclick = () =>
-  attempt("Guardando", async () => {
-    const s = {
-      ...state.settings,
-      device_name: $("deviceName").value.trim(),
-      token: $("token").value.trim(),
-      share_root: $("shareRoot").value.trim(),
-    };
-    await invoke("save_settings", { settings: s });
+$("saveSettings").onclick = async () => {
+  if (!state.settings) return;
+  const s = {
+    ...state.settings,
+    device_name: $("deviceName").value.trim() || state.settings.device_name,
+    token: $("token").value.trim() || state.settings.token,
+    share_root: state.shareRootPending || state.settings.share_root,
+  };
+  const ok = await call("save_settings", { settings: s }, "Ajustes guardados");
+  if (ok !== undefined) {
     state.settings = s;
-  });
+    state.shareRootPending = null;
+    $("shareShow").textContent = s.share_root;
+    if (!state.local.path) loadLocalDefault();
+  }
+};
+
+$("copyToken").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("token").value);
+    toast("Clave copiada", "ok");
+  } catch {
+    $("token").select();
+    toast("Copia la clave manualmente", "err");
+  }
+};
+
+$("sharePick").onclick = async () => {
+  const p = await call("choose_folder");
+  if (p) {
+    state.shareRootPending = p;
+    $("shareShow").textContent = p + "  (pulsa Guardar)";
+  }
+};
+
+async function checkStorage() {
+  const ok = await call("storage_access_status");
+  state.storageOk = ok !== false;
+  $("storageBanner").hidden = state.storageOk || !state.isMobile;
+}
+
+$("grantStorage").onclick = async () => {
+  await call("request_storage_access");
+  toast("Activa el acceso a todos los archivos y vuelve a ELink");
+};
+
+window.addEventListener("focus", checkStorage);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) checkStorage();
+});
+
+// ---------- actualizaciones ----------
+
+$("checkUpdate").onclick = async () => {
+  const v = await call("check_update");
+  if (v === undefined) return;
+  if (v) {
+    $("updateBtn").hidden = false;
+    $("updateBtn").textContent = `Instalar v${v}`;
+    toast(`Nueva versión disponible: v${v}`, "ok");
+  } else {
+    $("updateBtn").hidden = true;
+    toast("Estás al día", "ok");
+  }
+};
+
+$("updateBtn").onclick = async () => {
+  const ok = await confirmBox(
+    "Actualizar ELink",
+    state.isMobile
+      ? "Se descargará el APK nuevo y se abrirá el instalador de Android."
+      : "Se descargará e instalará la nueva versión. Luego reinicia ELink.",
+    "Actualizar"
+  );
+  if (!ok) return;
+  const v = await call("install_update");
+  if (v !== undefined) toast(state.isMobile ? "Instalador abierto" : `Actualizada a v${v}. Reinicia ELink.`, "ok");
+};
 
 // ---------- dispositivos ----------
 
+function peersKeyOf(list) {
+  return JSON.stringify(list.map((p) => [p.id, p.name, p.ip]).sort());
+}
+
 async function refreshPeers() {
-  state.peers = await invoke("list_peers").catch(() => []);
+  const list = (await invoke("list_peers").catch(() => [])) || [];
+  const key = peersKeyOf(list);
+  state.peers = list;
+  $("connInfo").textContent = list.length
+    ? `${list.length} dispositivo${list.length > 1 ? "s" : ""} cerca`
+    : "Buscando dispositivos…";
+  $("statPeers").textContent = list.length;
+  if (key === state.peersKey) return; // sin cambios: no tocar el DOM
+  state.peersKey = key;
   renderPeers();
-  renderPeerSelect();
+  renderPeerSelects();
+  renderPairs(); // los nombres de los pares dependen de los dispositivos conectados
 }
 
 function renderPeers() {
   const ul = $("peers");
   ul.innerHTML = "";
   if (!state.peers.length) {
-    ul.appendChild(el("li", "Ningún dispositivo ELink visible en la red todavía.", "muted"));
+    ul.appendChild(el("li", "Ningún dispositivo ELink visible. Abre ELink en el otro equipo con la misma Wi‑Fi y clave.", "muted"));
     return;
   }
   for (const p of state.peers) {
     const li = el("li");
-    const span = el("span", p.name);
-    span.appendChild(el("small", p.ip));
-    const b = el("button", "Explorar");
-    b.onclick = () => openPeer(p.id);
-    li.append(span, b);
+    const info = el("div", "", "info");
+    const name = el("strong");
+    name.append(el("span", "", "dot"), document.createTextNode(p.name));
+    info.append(name, el("small", p.ip));
+    const acts = el("div", "", "acts");
+    const b = el("button", "Archivos", "small");
+    b.onclick = () => {
+      state.peerId = p.id;
+      $("peerSelect").value = p.id;
+      showTab("files");
+      browseRemote("");
+    };
+    acts.appendChild(b);
+    li.append(info, acts);
     ul.appendChild(li);
   }
 }
 
-// ---------- explorador remoto ----------
-
-async function openPeer(id) {
-  state.peerId = id;
-  state.remotePath = "";
-  state.selected = null;
-  $("selected").textContent = "ninguno";
-  await browse();
-}
-
-async function browse() {
-  const list = await attempt("Cargando", () =>
-    invoke("remote_list", { peerId: state.peerId, path: state.remotePath })
-  );
-  if (!list) return;
-  $("remoteCrumb").textContent = "/" + state.remotePath;
-  const tb = $("files");
-  tb.innerHTML = "";
-  if (state.remotePath) tb.appendChild(row({ name: "..", is_dir: true }, true));
-  for (const e of list) tb.appendChild(row(e, false));
-}
-
-function row(e, up) {
-  const tr = el("tr");
-  tr.append(
-    el("td", (e.is_dir ? "📁 " : "📄 ") + e.name),
-    el("td", e.is_dir ? "" : fmtSize(e.size)),
-    el("td", fmtDate(e.modified))
-  );
-  tr.onclick = () => {
-    if (up) {
-      state.remotePath = parentRel(state.remotePath);
-      state.selected = null;
-      $("selected").textContent = "ninguno";
-      return browse();
-    }
-    if (e.is_dir) {
-      state.remotePath = joinRel(state.remotePath, e.name);
-      state.selected = null;
-      $("selected").textContent = "ninguno";
-      return browse();
-    }
-    document.querySelectorAll("#files tr.selected").forEach((r) => r.classList.remove("selected"));
-    tr.classList.add("selected");
-    state.selected = joinRel(state.remotePath, e.name);
-    $("selected").textContent = state.selected;
-  };
-  return tr;
-}
-
-function needsSelection() {
-  if (!state.peerId) {
-    toast("Primero elige un dispositivo");
-    return false;
+function fillSelect(sel, keepValue) {
+  const prev = keepValue || sel.value;
+  sel.innerHTML = "";
+  if (!state.peers.length) {
+    sel.appendChild(el("option", "— ninguno —"));
+    sel.value = "";
+    return;
   }
-  return true;
+  for (const p of state.peers) {
+    const o = el("option", p.name);
+    o.value = p.id;
+    sel.appendChild(o);
+  }
+  sel.value = state.peers.some((p) => p.id === prev) ? prev : state.peers[0].id;
 }
 
-$("btnDownload").onclick = async () => {
-  if (!needsSelection() || !state.selected) return toast("Selecciona un archivo remoto");
-  const dir = $("localPath").value.trim();
-  if (!dir) return toast("Indica la carpeta local de destino");
-  const ok = await attempt($("moveMode").checked ? "Moviendo" : "Copiando", () =>
-    invoke("download_file", {
-      peerId: state.peerId,
-      remotePath: state.selected,
-      localPath: joinLocal(dir, baseName(state.selected)),
-      deleteSource: $("moveMode").checked,
-    })
-  );
-  if (ok !== undefined) browse();
+function renderPeerSelects() {
+  fillSelect($("peerSelect"), state.peerId);
+  fillSelect($("pairPeer"));
+  const cur = $("peerSelect").value;
+  if (cur !== state.peerId) {
+    state.peerId = cur;
+    browseRemote("");
+  }
+  if (!state.peerId && state.peers.length) {
+    state.peerId = state.peers[0].id;
+    $("peerSelect").value = state.peerId;
+    browseRemote("");
+  }
+}
+
+$("peerSelect").onchange = () => {
+  state.peerId = $("peerSelect").value;
+  state.sel = null;
+  updateActions();
+  browseRemote("");
 };
 
-$("btnUpload").onclick = async () => {
-  if (!needsSelection()) return;
-  const file = $("localFile").value.trim();
-  if (!file) return toast("Indica el archivo local");
-  const ok = await attempt($("moveMode").checked ? "Moviendo" : "Enviando", () =>
-    invoke("upload_file", {
+// ---------- explorador local ----------
+
+async function loadLocalDefault() {
+  const dir = await call("default_local_dir");
+  if (dir) browseLocal(dir);
+}
+
+async function browseLocal(path) {
+  const list = await call("local_list", { path });
+  if (!list) return;
+  state.local.path = path;
+  state.sel = state.sel && state.sel.side === "local" ? null : state.sel;
+  $("localCrumb").textContent = path;
+  renderList($("localList"), list, "local");
+  updateActions();
+}
+
+$("localUp").onclick = () => {
+  if (state.local.path) browseLocal(parentLocal(state.local.path));
+};
+
+$("localPick").onclick = async () => {
+  const p = await call("choose_folder");
+  if (p) browseLocal(p);
+};
+
+// ---------- explorador remoto ----------
+
+async function browseRemote(path) {
+  if (!state.peerId) {
+    $("remoteList").innerHTML = "";
+    $("remoteList").appendChild(el("li", "Elige un dispositivo arriba.", "empty"));
+    $("remoteCrumb").textContent = "—";
+    return;
+  }
+  const list = await call("remote_list", { peerId: state.peerId, path });
+  if (!list) {
+    $("remoteList").innerHTML = "";
+    $("remoteList").appendChild(el("li", "No se puede leer ese dispositivo ahora.", "empty"));
+    return;
+  }
+  state.remote.path = path;
+  state.sel = state.sel && state.sel.side === "remote" ? null : state.sel;
+  $("remoteCrumb").textContent = "/" + path;
+  $("remoteTitle").textContent = peerName(state.peerId);
+  renderList($("remoteList"), list, "remote");
+  updateActions();
+}
+
+$("remoteUp").onclick = () => browseRemote(parentRel(state.remote.path));
+$("remoteRefresh").onclick = () => browseRemote(state.remote.path);
+
+// ---------- listas y selección ----------
+
+function renderList(ul, list, side) {
+  ul.innerHTML = "";
+  if (!list.length) {
+    ul.appendChild(el("li", "Carpeta vacía", "empty"));
+    return;
+  }
+  for (const e of list) {
+    const li = el("li");
+    const isSel = state.sel && state.sel.side === side && state.sel.name === e.name;
+    if (isSel) li.classList.add("sel");
+    const name = el("span", (e.is_dir ? "📁 " : "📄 ") + e.name, "name");
+    const meta = el("span", e.is_dir ? fmtDate(e.modified) : `${fmtSize(e.size)} · ${fmtDate(e.modified)}`, "meta");
+    li.append(name, meta);
+    li.onclick = () => {
+      if (e.is_dir) {
+        if (side === "local") browseLocal(joinLocal(state.local.path, e.name));
+        else browseRemote(joinRel(state.remote.path, e.name));
+        return;
+      }
+      state.sel = {
+        side,
+        name: e.name,
+        isDir: false,
+        path: side === "local" ? joinLocal(state.local.path, e.name) : joinRel(state.remote.path, e.name),
+      };
+      renderList(ul, list, side);
+      updateActions();
+    };
+    ul.appendChild(li);
+  }
+}
+
+function updateActions() {
+  const s = state.sel;
+  $("selectedInfo").textContent = s ? `${s.name} (${s.side === "local" ? "este" : "remoto"})` : "nada";
+  $("btnSend").disabled = !(s && s.side === "local" && state.peerId);
+  $("btnFetch").disabled = !(s && s.side === "remote");
+  $("btnDelete").disabled = !s;
+}
+
+$("btnSend").onclick = async () => {
+  const s = state.sel;
+  if (!s || s.side !== "local") return;
+  const move = $("moveMode").checked;
+  const ok = await call(
+    "upload_file",
+    {
       peerId: state.peerId,
-      localPath: file,
-      remotePath: joinRel(state.remotePath, baseName(file)),
-      deleteSource: $("moveMode").checked,
-    })
+      localPath: s.path,
+      remotePath: joinRel(state.remote.path, s.name),
+      deleteSource: move,
+    },
+    move ? "Movido al otro dispositivo" : "Enviado"
   );
-  if (ok !== undefined) browse();
+  if (ok !== undefined) {
+    state.sel = null;
+    browseLocal(state.local.path);
+    browseRemote(state.remote.path);
+  }
+};
+
+$("btnFetch").onclick = async () => {
+  const s = state.sel;
+  if (!s || s.side !== "remote") return;
+  if (!state.local.path) return toast("Elige una carpeta local primero", "err");
+  const move = $("moveMode").checked;
+  const ok = await call(
+    "download_file",
+    {
+      peerId: state.peerId,
+      remotePath: s.path,
+      localPath: joinLocal(state.local.path, s.name),
+      deleteSource: move,
+    },
+    move ? "Movido a este dispositivo" : "Traído a este dispositivo"
+  );
+  if (ok !== undefined) {
+    state.sel = null;
+    browseLocal(state.local.path);
+    browseRemote(state.remote.path);
+  }
 };
 
 $("btnDelete").onclick = async () => {
-  if (!needsSelection() || !state.selected) return toast("Selecciona un archivo remoto");
-  if (!confirm(`¿Borrar ${state.selected} en el otro dispositivo?`)) return;
-  const ok = await attempt("Borrando", () =>
-    invoke("remote_delete_path", { peerId: state.peerId, path: state.selected })
-  );
-  if (ok !== undefined) {
-    state.selected = null;
-    $("selected").textContent = "ninguno";
-    browse();
+  const s = state.sel;
+  if (!s) return;
+  const where = s.side === "local" ? "de este dispositivo" : "del otro dispositivo";
+  const ok = await confirmBox("Borrar", `¿Borrar «${s.name}» ${where}? No se puede deshacer.`, "Borrar", true);
+  if (!ok) return;
+  const done = s.side === "local"
+    ? await call("local_delete", { path: s.path }, "Borrado")
+    : await call("remote_delete_path", { peerId: state.peerId, path: s.path }, "Borrado");
+  if (done !== undefined) {
+    state.sel = null;
+    browseLocal(state.local.path);
+    browseRemote(state.remote.path);
   }
 };
 
 // ---------- sincronización ----------
 
-function renderPeerSelect() {
-  const sel = $("pairPeer");
-  const current = sel.value;
-  sel.innerHTML = "";
-  for (const p of state.peers) sel.appendChild(el("option", p.name, "")).value = p.id;
-  if (current) sel.value = current;
-}
-
 function renderPairs() {
   const ul = $("pairs");
   ul.innerHTML = "";
-  const pairs = state.settings?.pairs ?? [];
+  const pairs = (state.settings && state.settings.pairs) || [];
+  $("statPairs").textContent = pairs.length;
   if (!pairs.length) {
-    ul.appendChild(el("li", "No hay carpetas sincronizadas.", "muted"));
+    ul.appendChild(el("li", "Todavía no hay carpetas sincronizadas.", "muted"));
     return;
   }
   pairs.forEach((p, i) => {
     const li = el("li");
-    const info = el("span", `${p.local}  ⇄  ${peerName(p.peer_id)}:/${p.remote}`);
-    const actions = el("div");
-    actions.style.display = "flex";
-    actions.style.gap = "6px";
-    const sync = el("button", "Sincronizar");
-    sync.onclick = async () => {
-      const r = await attempt("Sincronizando", () => invoke("sync_now", { index: i }));
-      if (r) {
-        const err = r.errors.length ? ` · ${r.errors.length} errores` : "";
-        toast(`✔ ↑${r.uploaded} ↓${r.downloaded} =${r.unchanged}${err}`);
-      }
-    };
-    const rm = el("button", "Quitar", "ghost");
+    const info = el("div", "", "info");
+    info.append(
+      el("strong", p.local),
+      el("small", `⇄ ${peerName(p.peer_id)} : /${p.remote || "(compartida)"}`)
+    );
+    const acts = el("div", "", "acts");
+    const sync = el("button", "Sincronizar", "small");
+    sync.onclick = () => syncOne(i);
+    const rm = el("button", "Quitar", "small ghost");
     rm.onclick = async () => {
+      const ok = await confirmBox("Quitar sincronización", "Deja de sincronizar esta carpeta. Los archivos no se borran.", "Quitar", true);
+      if (!ok) return;
       const pairs2 = state.settings.pairs.filter((_, j) => j !== i);
-      await saveWithPairs(pairs2, "Quitando");
+      await savePairs(pairs2, "Sincronización quitada");
     };
-    actions.append(sync, rm);
-    li.append(info, actions);
+    acts.append(sync, rm);
+    li.append(info, acts);
     ul.appendChild(li);
   });
 }
 
-async function saveWithPairs(pairs, label) {
+async function syncOne(i) {
+  const r = await call("sync_now", { index: i });
+  if (!r) return;
+  const extra = r.errors.length ? ` · ${r.errors.length} error(es)` : "";
+  toast(`↑${r.uploaded}  ↓${r.downloaded}  =${r.unchanged}${extra}`, r.errors.length ? "err" : "ok");
+}
+
+$("syncAll").onclick = async () => {
+  const pairs = (state.settings && state.settings.pairs) || [];
+  if (!pairs.length) return toast("No hay carpetas que sincronizar", "err");
+  for (let i = 0; i < pairs.length; i++) await syncOne(i);
+};
+
+async function savePairs(pairs, okMsg) {
   const s = { ...state.settings, pairs };
-  const ok = await attempt(label, () => invoke("save_settings", { settings: s }));
+  const ok = await call("save_settings", { settings: s }, okMsg);
   if (ok !== undefined) {
     state.settings = s;
     renderPairs();
   }
 }
 
-$("addPair").onclick = () => {
-  const peerId = $("pairPeer").value;
-  const local = $("pairLocal").value.trim();
-  const remote = $("pairRemote").value.trim().replace(/^\/+|\/+$/g, "");
-  if (!peerId || !local) return toast("Elige dispositivo y carpeta local");
-  saveWithPairs([...state.settings.pairs, { peer_id: peerId, local, remote }], "Añadiendo par");
-};
-
-// ---------- actualizaciones ----------
-
-$("checkUpdate").onclick = async () => {
-  const v = await invoke("check_update").catch((e) => {
-    toast("✖ " + e);
-    return undefined;
-  });
-  if (v === undefined) return;
-  if (v) {
-    $("updateBtn").hidden = false;
-    $("updateBtn").textContent = `Instalar v${v}`;
-    toast(`Nueva versión disponible: v${v}`);
-  } else {
-    toast("Estás al día");
+$("pairPick").onclick = async () => {
+  const p = await call("choose_folder");
+  if (p) {
+    state.pairLocal = p;
+    $("pairLocalShow").textContent = p;
   }
 };
 
-$("updateBtn").onclick = async () => {
-  const v = await attempt("Instalando actualización", () => invoke("install_update"));
-  if (v !== undefined) toast(`Actualizada a v${v}. Reinicia ELink.`);
+$("addPair").onclick = async () => {
+  const peer = $("pairPeer").value;
+  const local = state.pairLocal;
+  const remote = $("pairRemote").value.trim().replace(/^\/+|\/+$/g, "");
+  if (!peer) return toast("Elige un dispositivo conectado", "err");
+  if (!local) return toast("Elige la carpeta de este dispositivo", "err");
+  const dup = state.settings.pairs.some((p) => p.peer_id === peer && p.local === local && p.remote === remote);
+  if (dup) return toast("Esa sincronización ya existe", "err");
+  await savePairs([...state.settings.pairs, { peer_id: peer, local, remote }], "Sincronización añadida");
+  state.pairLocal = "";
+  $("pairLocalShow").textContent = "Ninguna elegida";
+  $("pairRemote").value = "";
 };
 
 // ---------- arranque ----------
 
-loadSettings();
-refreshPeers();
-setInterval(refreshPeers, 4000);
+async function init() {
+  await loadSettings();
+  const v = await call("app_version");
+  if (v) {
+    $("versionText").textContent = v;
+    $("statVersion").textContent = v;
+  }
+  await checkStorage();
+  await loadLocalDefault();
+  await refreshPeers();
+  setInterval(refreshPeers, 4000);
+  setInterval(checkStorage, 15000);
+  if (!localStorage.getItem("elink.tutorialDone")) openTutorial();
+}
+
+init();

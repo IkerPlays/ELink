@@ -43,11 +43,15 @@ Para Android: `npx tauri android init && bash scripts/patch-android.sh` y luego 
 
 ## Limitaciones conocidas
 
-- Solo funciona en la misma LAN. Sin VPN ni relay.
-- En Android la carpeta compartida por defecto está dentro de la app. Para acceder a `Download/` u otras carpetas públicas hará falta permiso de almacenamiento completo (`MANAGE_EXTERNAL_STORAGE`) o SAF, que todavía no está implementado.
+- Solo funciona en la misma LAN (sin VPN ni relay).
+- En Android, las carpetas se usan por ruta real (`/storage/emulated/0/...`), así que necesitan el permiso **Acceso a todos los archivos** (ELink lo pide). Las tarjetas SD funcionan, pero solo las carpetas del almacenamiento principal y la SD pueden elegirse con el selector.
+- La sincronización automática solo corre mientras la app está abierta o en segundo plano en el escritorio. En Android el sistema puede pausarla al cerrar la app.
 - La sincronización no propaga borrados; solo copia y sobrescribe por fecha de modificación.
-- El APK de release va firmado si están los secrets de Android; si no, sale sin firmar.
-- Windows puede pedir permiso de firewall la primera vez.
+- El APK de release se firma con el keystore de los secrets. Si cambias de keystore, las versiones nuevas no podrán instalarse encima.
+
+## Android: plugin nativo
+
+`plugins/tauri-plugin-elink` contiene el código Kotlin para el selector de carpetas, el permiso de todos los archivos y la instalación de APK (descarga la release y abre el instalador del sistema). El APK de Android se actualiza desde Ajustes → Buscar.
 
 ## Secrets de GitHub (ya generados)
 

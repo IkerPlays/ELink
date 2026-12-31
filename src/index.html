@@ -2,83 +2,204 @@
 <html lang="es">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
   <title>ELink</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <header class="top">
-    <h1>ELink</h1>
-    <div class="top-actions">
-      <span id="status" class="status">Listo</span>
-      <button id="checkUpdate" class="ghost">Buscar actualizaciones</button>
-      <button id="updateBtn" hidden>Instalar</button>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">E</span>
+      <div>
+        <h1>ELink</h1>
+        <small id="connInfo">Buscando dispositivos…</small>
+      </div>
     </div>
+    <button class="icon-btn" id="openHelp" title="Tutorial" aria-label="Tutorial">?</button>
   </header>
 
-  <main class="grid">
-    <section class="card">
-      <h2>Este dispositivo</h2>
-      <label>Nombre<input id="deviceName" /></label>
-      <label>Clave de emparejamiento
-        <input id="token" />
-      </label>
-      <p class="hint">Usa la misma clave en todos tus dispositivos para que se reconozcan.</p>
-      <label>Carpeta compartida (ruta absoluta)
-        <input id="shareRoot" placeholder="C:\Users\tu\ELink o /storage/emulated/0/ELink" />
-      </label>
-      <button id="saveSettings">Guardar</button>
-    </section>
-
-    <section class="card">
-      <h2>Dispositivos cercanos</h2>
-      <ul id="peers" class="list"></ul>
-    </section>
-
-    <section class="card wide">
-      <h2>Explorar dispositivo remoto</h2>
-      <div class="crumb"><span id="remoteCrumb">/</span></div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Nombre</th><th>Tamaño</th><th>Modificado</th></tr></thead>
-          <tbody id="files"></tbody>
-        </table>
+  <!-- ========== INICIO ========== -->
+  <section class="tab active" data-tab="home">
+    <div class="card hero">
+      <h2>Tus dispositivos</h2>
+      <p class="muted">Mismo Wi‑Fi, misma clave de emparejamiento. Aparecen aquí solos.</p>
+    </div>
+    <div id="storageBanner" class="banner warn" hidden>
+      <div>
+        <strong>Falta el acceso a todos los archivos</strong>
+        <p>Sin él, ELink no puede leer ni escribir en tus carpetas.</p>
       </div>
-      <div class="transfer">
-        <p>Seleccionado: <strong id="selected">ninguno</strong></p>
-        <label>Carpeta local
-          <input id="localPath" placeholder="Carpeta local de destino" />
-        </label>
-        <label>Archivo local a enviar
-          <input id="localFile" placeholder="Ruta completa del archivo" />
-        </label>
-        <label class="check"><input id="moveMode" type="checkbox" /> Mover (borra el original)</label>
-        <div class="row">
-          <button id="btnDownload">↓ Traer seleccionado</button>
-          <button id="btnUpload">↑ Enviar archivo local aquí</button>
-          <button id="btnDelete" class="danger">Borrar seleccionado (remoto)</button>
+      <button id="grantStorage">Conceder</button>
+    </div>
+    <div class="card">
+      <ul id="peers" class="list"></ul>
+    </div>
+    <div class="card">
+      <h3>Resumen</h3>
+      <div class="stats">
+        <div><span id="statPeers">0</span><small>cercanos</small></div>
+        <div><span id="statPairs">0</span><small>carpetas sync</small></div>
+        <div><span id="statVersion">–</span><small>versión</small></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========== ARCHIVOS ========== -->
+  <section class="tab" data-tab="files">
+    <div class="card">
+      <label class="field">Dispositivo remoto
+        <select id="peerSelect"></select>
+      </label>
+    </div>
+
+    <div class="panes">
+      <div class="card pane">
+        <div class="pane-head">
+          <strong>Este dispositivo</strong>
+          <div class="pane-actions">
+            <button class="ghost small" id="localUp" title="Subir">↑</button>
+            <button class="ghost small" id="localPick">Elegir carpeta</button>
+          </div>
+        </div>
+        <div class="crumb" id="localCrumb">—</div>
+        <ul class="filelist" id="localList"></ul>
+      </div>
+
+      <div class="card pane">
+        <div class="pane-head">
+          <strong id="remoteTitle">Remoto</strong>
+          <div class="pane-actions">
+            <button class="ghost small" id="remoteUp" title="Subir">↑</button>
+            <button class="ghost small" id="remoteRefresh">⟳</button>
+          </div>
+        </div>
+        <div class="crumb" id="remoteCrumb">—</div>
+        <ul class="filelist" id="remoteList"></ul>
+      </div>
+    </div>
+
+    <div class="card actions">
+      <p class="muted">Seleccionado: <strong id="selectedInfo">nada</strong></p>
+      <label class="switch">
+        <input type="checkbox" id="moveMode" />
+        <span>Mover (borra el original al copiar)</span>
+      </label>
+      <div class="row">
+        <button id="btnSend" disabled>→ Enviar al otro</button>
+        <button id="btnFetch" disabled>← Traer aquí</button>
+        <button class="danger" id="btnDelete" disabled>Borrar</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ========== SINCRONIZAR ========== -->
+  <section class="tab" data-tab="sync">
+    <div class="card">
+      <div class="pane-head">
+        <h2>Carpetas sincronizadas</h2>
+        <button class="small" id="syncAll">Sincronizar todas</button>
+      </div>
+      <p class="muted">Cada carpeta se sincroniza sola cada 30 s mientras ambos dispositivos estén encendidos. Gana el archivo más reciente. Los borrados no se propagan.</p>
+      <ul id="pairs" class="list"></ul>
+    </div>
+
+    <div class="card">
+      <h3>Añadir carpeta</h3>
+      <label class="field">Dispositivo
+        <select id="pairPeer"></select>
+      </label>
+      <div class="field">
+        <span>Carpeta de este dispositivo</span>
+        <div class="pick-row">
+          <code id="pairLocalShow">Ninguna elegida</code>
+          <button class="ghost small" id="pairPick">Elegir</button>
         </div>
       </div>
-    </section>
+      <label class="field">Carpeta en el otro dispositivo
+        <input id="pairRemote" placeholder="Ej: Fotos  (vacío = su carpeta compartida)" />
+      </label>
+      <button id="addPair">Añadir sincronización</button>
+    </div>
+  </section>
 
-    <section class="card wide">
-      <h2>Carpetas sincronizadas</h2>
-      <ul id="pairs" class="list"></ul>
-      <div class="pair-form">
-        <label>Dispositivo
-          <select id="pairPeer"></select>
-        </label>
-        <label>Carpeta local
-          <input id="pairLocal" placeholder="Carpeta de este dispositivo" />
-        </label>
-        <label>Carpeta remota (relativa a su carpeta compartida)
-          <input id="pairRemote" placeholder="Ej: Fotos" />
-        </label>
-        <button id="addPair">Añadir par</button>
+  <!-- ========== AJUSTES ========== -->
+  <section class="tab" data-tab="settings">
+    <div class="card">
+      <h3>Este dispositivo</h3>
+      <label class="field">Nombre
+        <input id="deviceName" />
+      </label>
+      <label class="field">Clave de emparejamiento
+        <div class="pick-row">
+          <input id="token" />
+          <button class="ghost small" id="copyToken">Copiar</button>
+        </div>
+      </label>
+      <p class="hint">Pon exactamente la misma clave en todos tus dispositivos.</p>
+      <div class="field">
+        <span>Carpeta compartida</span>
+        <div class="pick-row">
+          <code id="shareShow">—</code>
+          <button class="ghost small" id="sharePick">Elegir</button>
+        </div>
       </div>
-      <p class="hint">La sincronización se ejecuta sola cada 30 s cuando ambos dispositivos están encendidos. Gana el archivo más reciente. Los borrados no se propagan.</p>
-    </section>
-  </main>
+      <button id="saveSettings">Guardar cambios</button>
+    </div>
+
+    <div class="card">
+      <h3>Actualizaciones</h3>
+      <p class="muted" id="updateText">Versión instalada: <span id="versionText">–</span></p>
+      <div class="row">
+        <button class="ghost" id="checkUpdate">Buscar</button>
+        <button id="updateBtn" hidden>Instalar</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Ayuda</h3>
+      <button class="ghost" id="openHelp2">Ver tutorial</button>
+    </div>
+  </section>
+
+  <!-- ========== NAV ========== -->
+  <nav class="tabbar">
+    <button class="tabbtn active" data-go="home"><span>⌂</span>Inicio</button>
+    <button class="tabbtn" data-go="files"><span>▤</span>Archivos</button>
+    <button class="tabbtn" data-go="sync"><span>⇅</span>Sync</button>
+    <button class="tabbtn" data-go="settings"><span>⚙</span>Ajustes</button>
+  </nav>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <!-- Modal genérico (confirmaciones) -->
+  <div class="modal" id="modal" hidden>
+    <div class="sheet">
+      <h3 id="modalTitle"></h3>
+      <p id="modalBody" class="muted"></p>
+      <div class="row end">
+        <button class="ghost" id="modalCancel">Cancelar</button>
+        <button id="modalOk">Aceptar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tutorial -->
+  <div class="modal" id="tutorial" hidden>
+    <div class="sheet tutorial">
+      <div class="step-dots" id="stepDots"></div>
+      <div class="step-body">
+        <div class="step-icon" id="stepIcon"></div>
+        <h3 id="stepTitle"></h3>
+        <p id="stepText" class="muted"></p>
+      </div>
+      <div class="row between">
+        <button class="ghost" id="tutPrev">Atrás</button>
+        <button class="ghost" id="tutSkip">Saltar</button>
+        <button id="tutNext">Siguiente</button>
+      </div>
+    </div>
+  </div>
 
   <script src="main.js"></script>
 </body>

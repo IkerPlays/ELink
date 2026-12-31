@@ -11,3 +11,6 @@ Thumbs.db
 *.key
 *.pub
 SECRETS*
+
+# Compilación de cualquier crate
+target/
