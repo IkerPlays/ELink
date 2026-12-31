@@ -10,6 +10,11 @@ on:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Reconstruir y volver a subir aunque la release ya exista"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,6 +37,7 @@ jobs:
         id: v
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
         run: |
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             TAG="${GITHUB_REF_NAME}"
@@ -40,7 +46,7 @@ jobs:
             TAG="v${VERSION}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+          if [ "${FORCE}" != "true" ] && gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "needed=false" >> "$GITHUB_OUTPUT"
             echo "La release ${TAG} ya existe"
           else
@@ -131,19 +137,27 @@ jobs:
       - name: Generar proyecto Android
         run: npx tauri android init
 
-      - name: Parchear proyecto Android y firma
+      - name: Parchear proyecto Android
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: bash scripts/patch-android.sh
 
-      - name: Compilar APK release
+      - name: Compilar APK release (sin firmar)
         run: npx tauri android build --apk
 
-      - name: Adjuntar APK al release
+      - name: Firmar APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          UNSIGNED=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release-unsigned.apk" | head -1)
+          mkdir -p dist
+          bash scripts/sign-android.sh "$UNSIGNED" "dist/ELink-${{ needs.version.outputs.tag }}-android.apk"
+
+      - name: Adjuntar APK firmado al release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.version.outputs.tag }}
-          files: src-tauri/gen/android/app/build/outputs/apk/**/*release*.apk
+          files: dist/*.apk
           fail_on_unmatched_files: true

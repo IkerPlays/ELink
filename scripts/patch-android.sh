@@ -31,14 +31,8 @@ print("AndroidManifest.xml parcheado")
 EOF
 
 if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
-  KS="$PWD/$GEN/elink-release.jks"
-  printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS"
-  cat > "$GEN/keystore.properties" <<EOF
-password=${ANDROID_KEYSTORE_PASSWORD}
-keyAlias=${ANDROID_KEY_ALIAS}
-storeFile=${KS}
-EOF
-  echo "Firma de release configurada"
+  printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$PWD/$GEN/elink-release.jks"
+  echo "Keystore de release preparado (la firma la hace scripts/sign-android.sh)"
 else
-  echo "Sin keystore en el entorno: el APK de release saldrá sin firmar"
+  echo "Sin keystore en el entorno: el APK de release no se firmará"
 fi
