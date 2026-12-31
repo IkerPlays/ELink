@@ -679,18 +679,41 @@ fn parse_manual(s: &str) -> Result<(String, u16), String> {
     Ok((ip.to_string(), port))
 }
 
-async fn probe(ip: &str, port: u16) -> Option<InfoResp> {
+/// Pide /api/info a una IP. Devuelve el motivo exacto si falla.
+async fn probe_once(ip: &str, port: u16) -> Result<InfoResp, String> {
     let c = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(8))
         .build()
-        .ok()?;
-    c.get(format!("http://{ip}:{port}/api/info"))
+        .map_err(err)?;
+    let resp = c
+        .get(format!("http://{ip}:{port}/api/info"))
         .send()
         .await
-        .ok()?
-        .json::<InfoResp>()
+        .map_err(|e| format!("{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("respuesta HTTP {}", resp.status()));
+    }
+    resp.json::<InfoResp>()
         .await
-        .ok()
+        .map_err(|e| format!("respuesta no válida ({e})"))
+}
+
+/// Reintenta 3 veces: la primera conexión por Wi‑Fi a veces tarda en despertar.
+async fn probe_retry(ip: &str, port: u16) -> Result<InfoResp, String> {
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        match probe_once(ip, port).await {
+            Ok(info) => return Ok(info),
+            Err(e) => last = e,
+        }
+        tokio::time::sleep(Duration::from_millis(500 * (attempt + 1))).await;
+    }
+    Err(last)
+}
+
+async fn probe(ip: &str, port: u16) -> Option<InfoResp> {
+    probe_once(ip, port).await.ok()
 }
 
 /// Sondea cada IP manual cada 5 s y la mantiene en la lista mientras responda.
@@ -1118,9 +1141,9 @@ fn save_settings(state: State<'_, Arc<Shared>>, settings: Settings) -> Result<()
 #[tauri::command]
 async fn add_manual_peer(state: State<'_, Arc<Shared>>, addr: String) -> Result<Peer, String> {
     let (ip, port) = parse_manual(&addr)?;
-    let info = probe(&ip, port).await.ok_or_else(|| {
+    let info = probe_retry(&ip, port).await.map_err(|why| {
         format!(
-            "No hay ELink en {ip}:{port}. Comprueba que la app está abierta en ese equipo y que el firewall (Windows) permite ELink en redes privadas."
+            "No se pudo conectar con {ip}:{port}: {why}. Comprueba que ELink está abierto en ese equipo."
         )
     })?;
     if info.id == state.id {
