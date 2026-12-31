@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>ELink</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="top">
+    <h1>ELink</h1>
+    <div class="top-actions">
+      <span id="status" class="status">Listo</span>
+      <button id="checkUpdate" class="ghost">Buscar actualizaciones</button>
+      <button id="updateBtn" hidden>Instalar</button>
+    </div>
+  </header>
+
+  <main class="grid">
+    <section class="card">
+      <h2>Este dispositivo</h2>
+      <label>Nombre<input id="deviceName" /></label>
+      <label>Clave de emparejamiento
+        <input id="token" />
+      </label>
+      <p class="hint">Usa la misma clave en todos tus dispositivos para que se reconozcan.</p>
+      <label>Carpeta compartida (ruta absoluta)
+        <input id="shareRoot" placeholder="C:\Users\tu\ELink o /storage/emulated/0/ELink" />
+      </label>
+      <button id="saveSettings">Guardar</button>
+    </section>
+
+    <section class="card">
+      <h2>Dispositivos cercanos</h2>
+      <ul id="peers" class="list"></ul>
+    </section>
+
+    <section class="card wide">
+      <h2>Explorar dispositivo remoto</h2>
+      <div class="crumb"><span id="remoteCrumb">/</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Nombre</th><th>Tamaño</th><th>Modificado</th></tr></thead>
+          <tbody id="files"></tbody>
+        </table>
+      </div>
+      <div class="transfer">
+        <p>Seleccionado: <strong id="selected">ninguno</strong></p>
+        <label>Carpeta local
+          <input id="localPath" placeholder="Carpeta local de destino" />
+        </label>
+        <label>Archivo local a enviar
+          <input id="localFile" placeholder="Ruta completa del archivo" />
+        </label>
+        <label class="check"><input id="moveMode" type="checkbox" /> Mover (borra el original)</label>
+        <div class="row">
+          <button id="btnDownload">↓ Traer seleccionado</button>
+          <button id="btnUpload">↑ Enviar archivo local aquí</button>
+          <button id="btnDelete" class="danger">Borrar seleccionado (remoto)</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card wide">
+      <h2>Carpetas sincronizadas</h2>
+      <ul id="pairs" class="list"></ul>
+      <div class="pair-form">
+        <label>Dispositivo
+          <select id="pairPeer"></select>
+        </label>
+        <label>Carpeta local
+          <input id="pairLocal" placeholder="Carpeta de este dispositivo" />
+        </label>
+        <label>Carpeta remota (relativa a su carpeta compartida)
+          <input id="pairRemote" placeholder="Ej: Fotos" />
+        </label>
+        <button id="addPair">Añadir par</button>
+      </div>
+      <p class="hint">La sincronización se ejecuta sola cada 30 s cuando ambos dispositivos están encendidos. Gana el archivo más reciente. Los borrados no se propagan.</p>
+    </section>
+  </main>
+
+  <script src="main.js"></script>
+</body>
+</html>
