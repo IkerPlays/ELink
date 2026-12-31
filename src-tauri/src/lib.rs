@@ -525,7 +525,7 @@ async fn api_delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Debug)]
 struct InfoResp {
     id: String,
     name: String,
@@ -664,7 +664,14 @@ async fn run_discovery(s: Arc<Shared>) {
 
 /// Valida "IP" o "IP:puerto" (IPv4). Sin puerto usa el puerto por defecto.
 fn parse_manual(s: &str) -> Result<(String, u16), String> {
-    let t = s.trim();
+    // Acepta también lo que se pega desde el navegador: "http://IP:puerto/api/info".
+    let mut t = s.trim();
+    for scheme in ["http://", "https://"] {
+        if let Some(rest) = t.strip_prefix(scheme) {
+            t = rest;
+        }
+    }
+    let t = t.split('/').next().unwrap_or("").trim();
     let (ip, port) = match t.split_once(':') {
         Some((ip, p)) => (
             ip.trim(),
@@ -686,17 +693,29 @@ async fn probe_once(ip: &str, port: u16) -> Result<InfoResp, String> {
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(err)?;
+    let url = format!("http://{ip}:{port}/api/info");
     let resp = c
-        .get(format!("http://{ip}:{port}/api/info"))
+        .get(&url)
         .send()
         .await
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| format!("no se pudo abrir {url} ({})", err_chain(&e)))?;
     if !resp.status().is_success() {
         return Err(format!("respuesta HTTP {}", resp.status()));
     }
     resp.json::<InfoResp>()
         .await
         .map_err(|e| format!("respuesta no válida ({e})"))
+}
+
+/// Texto completo de un error de red (incluye la causa interna).
+fn err_chain(e: &dyn std::error::Error) -> String {
+    let mut parts = vec![e.to_string()];
+    let mut src = e.source();
+    while let Some(s) = src {
+        parts.push(s.to_string());
+        src = s.source();
+    }
+    parts.join(" → ")
 }
 
 /// Reintenta 3 veces: la primera conexión por Wi‑Fi a veces tarda en despertar.
@@ -1691,5 +1710,49 @@ mod tests {
         assert_eq!(conflict_rel("foto.jpg", 42), "foto (conflicto 42).jpg");
         assert_eq!(conflict_rel("Fotos/2026/a.b.png", 7), "Fotos/2026/a.b (conflicto 7).png");
         assert_eq!(conflict_rel("LEEME", 1), "LEEME (conflicto 1)");
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+
+    #[test]
+    fn parse_accepts_ip_ip_port_and_pasted_urls() {
+        assert_eq!(parse_manual("192.168.1.20").unwrap(), ("192.168.1.20".into(), API_PORT));
+        assert_eq!(parse_manual(" 192.168.1.20:47821 ").unwrap(), ("192.168.1.20".into(), 47821));
+        assert_eq!(
+            parse_manual("http://192.168.1.20:47821/api/info").unwrap(),
+            ("192.168.1.20".into(), 47821)
+        );
+        assert_eq!(parse_manual("https://10.0.0.5/").unwrap(), ("10.0.0.5".into(), API_PORT));
+        assert!(parse_manual("pc-de-casa").is_err());
+        assert!(parse_manual("192.168.1.20:99999").is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_reads_identity_from_a_real_server() {
+        async fn info() -> Json<InfoResp> {
+            Json(InfoResp { id: "abc".into(), name: "PC de prueba".into() })
+        }
+        let app = Router::new().route("/api/info", get(info));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let got = probe_retry("127.0.0.1", port).await.unwrap();
+        assert_eq!(got.id, "abc");
+        assert_eq!(got.name, "PC de prueba");
+    }
+
+    #[tokio::test]
+    async fn probe_reports_a_clear_error_when_nothing_listens() {
+        // Puerto libre: nadie escucha, debe devolver un motivo legible.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let e = probe_once("127.0.0.1", port).await.unwrap_err();
+        assert!(e.contains("127.0.0.1"), "{e}");
     }
 }
