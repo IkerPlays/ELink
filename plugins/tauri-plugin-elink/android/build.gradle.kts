@@ -4,7 +4,7 @@ plugins {
 }
 
 android {
-    namespace = "com.ikerplays.elink"
+    namespace = "com.ikerplays.elink.plugin"
     compileSdk = 36
 
     defaultConfig {
