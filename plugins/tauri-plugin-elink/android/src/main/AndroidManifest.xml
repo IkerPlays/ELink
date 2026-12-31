@@ -5,7 +5,7 @@
 
     <application>
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="com.ikerplays.elink.ElinkFileProvider"
             android:authorities="${applicationId}.elinkfileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
