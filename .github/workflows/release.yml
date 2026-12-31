@@ -155,9 +155,10 @@ jobs:
           mkdir -p dist
           bash scripts/sign-android.sh "$UNSIGNED" "dist/ELink-${{ needs.version.outputs.tag }}-android.apk"
 
-      - name: Adjuntar APK firmado al release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          files: dist/*.apk
-          fail_on_unmatched_files: true
+      - name: Subir APK firmado al release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          gh release delete-asset "$TAG" app-universal-release-unsigned.apk --repo "$GITHUB_REPOSITORY" --yes || true
+          gh release upload "$TAG" dist/*.apk --repo "$GITHUB_REPOSITORY" --clobber
