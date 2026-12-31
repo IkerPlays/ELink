@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -8,12 +8,14 @@ use std::{
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Query, State as AState},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri},
     routing::{get, post},
     Json, Router,
 };
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State};
+use sha2::Sha256;
+use tauri::{Emitter, Manager, State};
 use tokio::net::UdpSocket;
 use uuid::Uuid;
 
@@ -21,11 +23,21 @@ use uuid::Uuid;
 const DISCOVERY_PORT: u16 = 47820;
 /// Puerto TCP de la API de archivos.
 const API_PORT: u16 = 47821;
-const TOKEN_HEADER: &str = "x-elink-token";
+const SIG_HEADER: &str = "x-elink-sig";
+const TS_HEADER: &str = "x-elink-ts";
+/// Ventana de validez de una firma (anti-repetición).
+const AUTH_WINDOW_SECS: u64 = 60;
 const PEER_TIMEOUT_SECS: u64 = 12;
 const SYNC_INTERVAL_SECS: u64 = 30;
 /// Tolerancia de mtime (FAT/exFAT guarda con resolución de 2 s).
 const MTIME_TOLERANCE: u64 = 2;
+/// Mínimo de caracteres de la clave de emparejamiento.
+const MIN_TOKEN_LEN: usize = 16;
+/// Protección: si un sync quiere borrar más de esto de golpe, no borra.
+const DELETE_GUARD_MIN: usize = 5;
+const TMP_SUFFIX: &str = ".elink-tmp";
+
+type HmacSha256 = Hmac<Sha256>;
 
 // ---------------------------------------------------------------------------
 // Modelos
@@ -41,12 +53,18 @@ pub struct Settings {
     pub pairs: Vec<SyncPair>,
 }
 
-/// Carpeta local ⇄ carpeta (relativa a share_root) de un peer.
+/// Carpeta local ⇄ carpeta (relativa a la compartida) de un peer.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SyncPair {
     pub local: String,
     pub peer_id: String,
     pub remote: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -81,21 +99,34 @@ pub struct ManifestEntry {
     pub modified: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Default)]
 pub struct SyncReport {
     pub uploaded: u32,
     pub downloaded: u32,
     pub unchanged: u32,
+    pub deleted: u32,
+    pub conflicts: u32,
+    pub guarded: bool,
     pub errors: Vec<String>,
+}
+
+/// Estado tras el último sync de cada par: ruta → mtime acordado en ambos lados.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct SyncState {
+    #[serde(default)]
+    pub pairs: HashMap<String, HashMap<String, u64>>,
 }
 
 pub struct Shared {
     pub id: String,
     pub settings: RwLock<Settings>,
     pub config_path: PathBuf,
+    pub state_path: PathBuf,
+    pub sync_state: RwLock<SyncState>,
     pub peers: RwLock<HashMap<String, Peer>>,
     /// Evita que dos syncs (manual + automática) corran a la vez.
     pub sync_lock: tokio::sync::Mutex<()>,
+    pub app: tauri::AppHandle,
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +160,26 @@ fn err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Comparación en tiempo constante (no filtra la firma por tiempos de respuesta).
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+/// Firma de una petición: HMAC-SHA256(clave, método \n ruta?query \n timestamp).
+fn sign(token: &str, method: &str, path_q: &str, ts: u64) -> String {
+    let mut mac = HmacSha256::new_from_slice(token.as_bytes()).expect("HMAC acepta cualquier clave");
+    mac.update(format!("{method}\n{path_q}\n{ts}").as_bytes());
+    to_hex(&mac.finalize().into_bytes())
+}
+
 /// Une una carpeta raíz y una ruta relativa rechazando cualquier "..".
 fn safe_join(root: &str, rel: &str) -> Result<PathBuf, String> {
     if root.is_empty() {
@@ -153,13 +204,36 @@ fn join_rel(base: &str, rel: &str) -> String {
     }
 }
 
+/// Nombre de copia de conflicto: "foto.jpg" → "foto (conflicto 1735648800).jpg".
+pub fn conflict_rel(rel: &str, stamp: u64) -> String {
+    let (dir, name) = match rel.rfind('/') {
+        Some(i) => (&rel[..=i], &rel[i + 1..]),
+        None => ("", rel),
+    };
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    format!("{dir}{stem} (conflicto {stamp}){ext}")
+}
+
+fn tmp_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(TMP_SUFFIX);
+    PathBuf::from(s)
+}
+
 fn list_dir(dir: &Path) -> std::io::Result<Vec<Entry>> {
     let mut v = Vec::new();
     for e in std::fs::read_dir(dir)? {
         let e = e?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(TMP_SUFFIX) {
+            continue;
+        }
         let m = e.metadata()?;
         v.push(Entry {
-            name: e.file_name().to_string_lossy().into_owned(),
+            name,
             is_dir: m.is_dir(),
             size: m.len(),
             modified: mtime_secs(&m),
@@ -183,7 +257,11 @@ pub fn walk(base: &Path) -> Vec<ManifestEntry> {
         };
         for e in rd.flatten() {
             let Ok(meta) = e.metadata() else { continue };
-            let child = rel.join(e.file_name());
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(TMP_SUFFIX) {
+                continue;
+            }
+            let child = rel.join(&name);
             if meta.is_dir() {
                 stack.push(child);
             } else if meta.is_file() {
@@ -204,19 +282,107 @@ pub fn walk(base: &Path) -> Vec<ManifestEntry> {
 }
 
 // ---------------------------------------------------------------------------
+// Lógica de sincronización (pura, testeable)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Action {
+    Nothing,
+    Push,
+    Pull,
+    DeleteLocal,
+    DeleteRemote,
+    Conflict { local_wins: bool },
+}
+
+fn changed(now_m: u64, prev_m: u64) -> bool {
+    now_m.abs_diff(prev_m) > MTIME_TOLERANCE
+}
+
+/// Decide qué hacer con un archivo según su mtime local, remoto y el último sync.
+pub fn decide(l: Option<u64>, r: Option<u64>, prev: Option<u64>) -> Action {
+    match (l, r) {
+        (None, None) => Action::Nothing,
+        (Some(lm), None) => match prev {
+            None => Action::Push,
+            Some(p) if changed(lm, p) => Action::Push,
+            Some(_) => Action::DeleteLocal, // lo borró el otro lado
+        },
+        (None, Some(rm)) => match prev {
+            None => Action::Pull,
+            Some(p) if changed(rm, p) => Action::Pull,
+            Some(_) => Action::DeleteRemote, // lo borramos aquí
+        },
+        (Some(lm), Some(rm)) => {
+            if lm.abs_diff(rm) <= MTIME_TOLERANCE {
+                return Action::Nothing;
+            }
+            let local_newer = lm > rm;
+            match prev {
+                None => {
+                    if local_newer {
+                        Action::Push
+                    } else {
+                        Action::Pull
+                    }
+                }
+                Some(p) => match (changed(lm, p), changed(rm, p)) {
+                    (true, true) => Action::Conflict {
+                        local_wins: local_newer,
+                    },
+                    (true, false) => Action::Push,
+                    (false, true) => Action::Pull,
+                    (false, false) => {
+                        if local_newer {
+                            Action::Push
+                        } else {
+                            Action::Pull
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+fn pair_key(p: &SyncPair) -> String {
+    format!("{}|{}|{}", p.peer_id, p.local, p.remote)
+}
+
+// ---------------------------------------------------------------------------
 // Servidor HTTP (lo que los demás dispositivos consumen)
 // ---------------------------------------------------------------------------
 
 type ApiResult<T> = Result<T, (StatusCode, String)>;
 
-fn check(h: &HeaderMap, s: &Shared) -> ApiResult<()> {
+fn unauthorized(msg: &str) -> (StatusCode, String) {
+    (StatusCode::UNAUTHORIZED, msg.into())
+}
+
+/// Verifica la firma HMAC y la ventana de tiempo de la petición.
+fn check(h: &HeaderMap, method: &Method, uri: &Uri, s: &Shared) -> ApiResult<()> {
     let token = s.settings.read().unwrap().token.clone();
-    let ok = !token.is_empty()
-        && h.get(TOKEN_HEADER).and_then(|v| v.to_str().ok()) == Some(token.as_str());
-    if ok {
+    if token.len() < MIN_TOKEN_LEN {
+        return Err(unauthorized("clave de emparejamiento no configurada"));
+    }
+    let ts: u64 = h
+        .get(TS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| unauthorized("falta la firma"))?;
+    if now().abs_diff(ts) > AUTH_WINDOW_SECS {
+        return Err(unauthorized("firma caducada: revisa la hora de los dispositivos"));
+    }
+    let sig = h
+        .get(SIG_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| unauthorized("falta la firma"))?;
+    let pq = uri.path_and_query().map(|p| p.as_str()).unwrap_or(uri.path());
+    let expected = sign(&token, method.as_str(), pq, ts);
+    if ct_eq(&expected, sig) {
         Ok(())
     } else {
-        Err((StatusCode::UNAUTHORIZED, "token inválido".into()))
+        Err(unauthorized("clave de emparejamiento incorrecta"))
     }
 }
 
@@ -254,9 +420,11 @@ struct MoveBody {
 async fn api_list(
     AState(s): AState<Arc<Shared>>,
     h: HeaderMap,
+    method: Method,
+    uri: Uri,
     Query(q): Query<PathQ>,
 ) -> ApiResult<Json<Vec<Entry>>> {
-    check(&h, &s)?;
+    check(&h, &method, &uri, &s)?;
     let dir = safe_join(&root_of(&s), &q.path).map_err(bad)?;
     Ok(Json(list_dir(&dir).map_err(io)?))
 }
@@ -264,9 +432,11 @@ async fn api_list(
 async fn api_manifest(
     AState(s): AState<Arc<Shared>>,
     h: HeaderMap,
+    method: Method,
+    uri: Uri,
     Query(q): Query<PathQ>,
 ) -> ApiResult<Json<Vec<ManifestEntry>>> {
-    check(&h, &s)?;
+    check(&h, &method, &uri, &s)?;
     let dir = safe_join(&root_of(&s), &q.path).map_err(bad)?;
     let list = tokio::task::spawn_blocking(move || walk(&dir))
         .await
@@ -277,9 +447,11 @@ async fn api_manifest(
 async fn api_get_file(
     AState(s): AState<Arc<Shared>>,
     h: HeaderMap,
+    method: Method,
+    uri: Uri,
     Query(q): Query<PathQ>,
 ) -> ApiResult<Vec<u8>> {
-    check(&h, &s)?;
+    check(&h, &method, &uri, &s)?;
     let p = safe_join(&root_of(&s), &q.path).map_err(bad)?;
     tokio::fs::read(&p).await.map_err(io)
 }
@@ -287,27 +459,34 @@ async fn api_get_file(
 async fn api_put_file(
     AState(s): AState<Arc<Shared>>,
     h: HeaderMap,
+    method: Method,
+    uri: Uri,
     Query(q): Query<PutQ>,
     body: Bytes,
 ) -> ApiResult<StatusCode> {
-    check(&h, &s)?;
+    check(&h, &method, &uri, &s)?;
     let p = safe_join(&root_of(&s), &q.path).map_err(bad)?;
     if let Some(parent) = p.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(io)?;
     }
-    tokio::fs::write(&p, &body).await.map_err(io)?;
+    // Escritura atómica: primero a un temporal, luego renombrado.
+    let tmp = tmp_path(&p);
+    tokio::fs::write(&tmp, &body).await.map_err(io)?;
     if q.modified > 0 {
-        set_mtime(&p, q.modified);
+        set_mtime(&tmp, q.modified);
     }
+    tokio::fs::rename(&tmp, &p).await.map_err(io)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn api_move(
     AState(s): AState<Arc<Shared>>,
     h: HeaderMap,
+    method: Method,
+    uri: Uri,
     Json(b): Json<MoveBody>,
 ) -> ApiResult<StatusCode> {
-    check(&h, &s)?;
+    check(&h, &method, &uri, &s)?;
     let root = root_of(&s);
     let from = safe_join(&root, &b.from).map_err(bad)?;
     let to = safe_join(&root, &b.to).map_err(bad)?;
@@ -321,9 +500,11 @@ async fn api_move(
 async fn api_delete(
     AState(s): AState<Arc<Shared>>,
     h: HeaderMap,
+    method: Method,
+    uri: Uri,
     Query(q): Query<PathQ>,
 ) -> ApiResult<StatusCode> {
-    check(&h, &s)?;
+    check(&h, &method, &uri, &s)?;
     let p = safe_join(&root_of(&s), &q.path).map_err(bad)?;
     let meta = tokio::fs::metadata(&p).await.map_err(io)?;
     if meta.is_dir() {
@@ -459,11 +640,31 @@ async fn ok(resp: reqwest::Response) -> Result<reqwest::Response, String> {
     Err(format!("{status}: {body}"))
 }
 
+/// URL con parámetros codificados. La firma se calcula sobre esta misma cadena.
+fn signed_url(base: &str, path: &str, params: &[(&str, &str)]) -> Result<reqwest::Url, String> {
+    let mut u = reqwest::Url::parse(&format!("{base}{path}")).map_err(err)?;
+    if !params.is_empty() {
+        u.query_pairs_mut().extend_pairs(params.iter().copied());
+    }
+    Ok(u)
+}
+
+fn path_q(u: &reqwest::Url) -> String {
+    match u.query() {
+        Some(q) => format!("{}?{}", u.path(), q),
+        None => u.path().to_string(),
+    }
+}
+
+fn auth(rb: reqwest::RequestBuilder, method: &str, u: &reqwest::Url, token: &str) -> reqwest::RequestBuilder {
+    let ts = now();
+    rb.header(TS_HEADER, ts.to_string())
+        .header(SIG_HEADER, sign(token, method, &path_q(u), ts))
+}
+
 async fn remote_list_dir(r: &Remote, path: &str) -> Result<Vec<Entry>, String> {
-    let resp = client()
-        .get(format!("{}/api/list", r.base))
-        .header(TOKEN_HEADER, &r.token)
-        .query(&[("path", path)])
+    let u = signed_url(&r.base, "/api/list", &[("path", path)])?;
+    let resp = auth(client().get(u.clone()), "GET", &u, &r.token)
         .send()
         .await
         .map_err(err)?;
@@ -471,10 +672,8 @@ async fn remote_list_dir(r: &Remote, path: &str) -> Result<Vec<Entry>, String> {
 }
 
 async fn remote_manifest(r: &Remote, path: &str) -> Result<Vec<ManifestEntry>, String> {
-    let resp = client()
-        .get(format!("{}/api/manifest", r.base))
-        .header(TOKEN_HEADER, &r.token)
-        .query(&[("path", path)])
+    let u = signed_url(&r.base, "/api/manifest", &[("path", path)])?;
+    let resp = auth(client().get(u.clone()), "GET", &u, &r.token)
         .send()
         .await
         .map_err(err)?;
@@ -482,10 +681,8 @@ async fn remote_manifest(r: &Remote, path: &str) -> Result<Vec<ManifestEntry>, S
 }
 
 async fn pull(r: &Remote, remote_rel: &str, local: &Path, modified: u64) -> Result<(), String> {
-    let resp = client()
-        .get(format!("{}/api/file", r.base))
-        .header(TOKEN_HEADER, &r.token)
-        .query(&[("path", remote_rel)])
+    let u = signed_url(&r.base, "/api/file", &[("path", remote_rel)])?;
+    let resp = auth(client().get(u.clone()), "GET", &u, &r.token)
         .send()
         .await
         .map_err(err)?;
@@ -493,10 +690,12 @@ async fn pull(r: &Remote, remote_rel: &str, local: &Path, modified: u64) -> Resu
     if let Some(parent) = local.parent() {
         tokio::fs::create_dir_all(parent).await.map_err(err)?;
     }
-    tokio::fs::write(local, &bytes).await.map_err(err)?;
+    let tmp = tmp_path(local);
+    tokio::fs::write(&tmp, &bytes).await.map_err(err)?;
     if modified > 0 {
-        set_mtime(local, modified);
+        set_mtime(&tmp, modified);
     }
+    tokio::fs::rename(&tmp, local).await.map_err(err)?;
     Ok(())
 }
 
@@ -504,10 +703,12 @@ async fn push(r: &Remote, local: &Path, remote_rel: &str) -> Result<(), String> 
     let data = tokio::fs::read(local).await.map_err(err)?;
     let meta = tokio::fs::metadata(local).await.map_err(err)?;
     let modified = mtime_secs(&meta).to_string();
-    let resp = client()
-        .put(format!("{}/api/file", r.base))
-        .header(TOKEN_HEADER, &r.token)
-        .query(&[("path", remote_rel), ("modified", modified.as_str())])
+    let u = signed_url(
+        &r.base,
+        "/api/file",
+        &[("path", remote_rel), ("modified", modified.as_str())],
+    )?;
+    let resp = auth(client().put(u.clone()), "PUT", &u, &r.token)
         .body(data)
         .send()
         .await
@@ -517,10 +718,8 @@ async fn push(r: &Remote, local: &Path, remote_rel: &str) -> Result<(), String> 
 }
 
 async fn remote_delete(r: &Remote, remote_rel: &str) -> Result<(), String> {
-    let resp = client()
-        .delete(format!("{}/api/file", r.base))
-        .header(TOKEN_HEADER, &r.token)
-        .query(&[("path", remote_rel)])
+    let u = signed_url(&r.base, "/api/file", &[("path", remote_rel)])?;
+    let resp = auth(client().delete(u.clone()), "DELETE", &u, &r.token)
         .send()
         .await
         .map_err(err)?;
@@ -528,11 +727,64 @@ async fn remote_delete(r: &Remote, remote_rel: &str) -> Result<(), String> {
     Ok(())
 }
 
+async fn remote_move(r: &Remote, from: &str, to: &str) -> Result<(), String> {
+    let u = signed_url(&r.base, "/api/move", &[])?;
+    let resp = auth(client().post(u.clone()), "POST", &u, &r.token)
+        .json(&serde_json::json!({ "from": from, "to": to }))
+        .send()
+        .await
+        .map_err(err)?;
+    ok(resp).await?;
+    Ok(())
+}
+
+/// Reintenta una subida hasta 3 veces (las redes Wi‑Fi fallan a veces).
+async fn push_retry(r: &Remote, local: &Path, remote_rel: &str) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        match push(r, local, remote_rel).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e;
+                tokio::time::sleep(Duration::from_millis(700 * (attempt + 1))).await;
+            }
+        }
+    }
+    Err(last)
+}
+
+async fn pull_retry(r: &Remote, remote_rel: &str, local: &Path, modified: u64) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        match pull(r, remote_rel, local, modified).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last = e;
+                tokio::time::sleep(Duration::from_millis(700 * (attempt + 1))).await;
+            }
+        }
+    }
+    Err(last)
+}
+
 // ---------------------------------------------------------------------------
-// Sincronización de carpetas (el más reciente gana, sobrescribe)
+// Sincronización de carpetas
 // ---------------------------------------------------------------------------
 
-async fn sync_pair_inner(s: &Shared, pair: &SyncPair) -> Result<SyncReport, String> {
+fn save_sync_state(s: &Shared) -> Result<(), String> {
+    let st = s.sync_state.read().unwrap().clone();
+    let json = serde_json::to_string(&st).map_err(err)?;
+    std::fs::write(&s.state_path, json).map_err(err)
+}
+
+fn load_sync_state(path: &Path) -> SyncState {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+async fn sync_pair_inner(s: &Shared, idx: usize, pair: &SyncPair) -> Result<SyncReport, String> {
     let r = remote_for(s, &pair.peer_id)?;
     let remote_files = remote_manifest(&r, &pair.remote).await?;
 
@@ -543,59 +795,149 @@ async fn sync_pair_inner(s: &Shared, pair: &SyncPair) -> Result<SyncReport, Stri
         .await
         .map_err(err)?;
 
-    let mut remote_map: HashMap<String, ManifestEntry> = remote_files
+    let key = pair_key(pair);
+    let prev: HashMap<String, u64> = s
+        .sync_state
+        .read()
+        .unwrap()
+        .pairs
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    let lmap: HashMap<String, u64> = local_files.iter().map(|e| (e.path.clone(), e.modified)).collect();
+    let rmap: HashMap<String, u64> = remote_files.iter().map(|e| (e.path.clone(), e.modified)).collect();
+
+    // Unión de todas las rutas conocidas (incluidas las que solo estaban en el estado previo).
+    let mut all: BTreeSet<String> = BTreeSet::new();
+    all.extend(lmap.keys().cloned());
+    all.extend(rmap.keys().cloned());
+    all.extend(prev.keys().cloned());
+
+    let plan: Vec<(String, Action)> = all
         .into_iter()
-        .map(|e| (e.path.clone(), e))
+        .map(|p| {
+            let a = decide(lmap.get(&p).copied(), rmap.get(&p).copied(), prev.get(&p).copied());
+            (p, a)
+        })
         .collect();
 
-    let mut report = SyncReport {
-        uploaded: 0,
-        downloaded: 0,
-        unchanged: 0,
-        errors: Vec::new(),
-    };
+    // Red de seguridad: si de golpe se quieren borrar muchos archivos, no se borra nada.
+    let deletes = plan
+        .iter()
+        .filter(|(_, a)| matches!(a, Action::DeleteLocal | Action::DeleteRemote))
+        .count();
+    let guarded = deletes >= DELETE_GUARD_MIN && deletes * 2 > prev.len();
 
-    for l in local_files {
-        let remote_path = join_rel(&pair.remote, &l.path);
-        let local_path = local_dir.join(&l.path);
-        match remote_map.remove(&l.path) {
-            None => match push(&r, &local_path, &remote_path).await {
-                Ok(()) => report.uploaded += 1,
-                Err(e) => report.errors.push(format!("{}: {e}", l.path)),
+    let total = plan.len();
+    let mut report = SyncReport {
+        guarded,
+        ..Default::default()
+    };
+    if guarded {
+        report.errors.push(format!(
+            "{deletes} borrados a la vez: no se han aplicado. Revísalos a mano y vuelve a sincronizar."
+        ));
+    }
+    let mut new_state: HashMap<String, u64> = HashMap::new();
+    let stamp = now();
+
+    for (i, (path, action)) in plan.into_iter().enumerate() {
+        let rpath = join_rel(&pair.remote, &path);
+        let lpath = local_dir.join(&path);
+        let l = lmap.get(&path).copied();
+        let rm = rmap.get(&path).copied();
+        let prev_m = prev.get(&path).copied();
+
+        let outcome: Result<Option<u64>, String> = match action {
+            Action::Nothing => {
+                report.unchanged += 1;
+                Ok(l)
+            }
+            Action::Push => match push_retry(&r, &lpath, &rpath).await {
+                Ok(()) => {
+                    report.uploaded += 1;
+                    Ok(l)
+                }
+                Err(e) => Err(e),
             },
-            Some(rm) => {
-                if l.modified > rm.modified + MTIME_TOLERANCE {
-                    match push(&r, &local_path, &remote_path).await {
-                        Ok(()) => report.uploaded += 1,
-                        Err(e) => report.errors.push(format!("{}: {e}", l.path)),
+            Action::Pull => {
+                let m = rm.unwrap_or(0);
+                match pull_retry(&r, &rpath, &lpath, m).await {
+                    Ok(()) => {
+                        report.downloaded += 1;
+                        Ok(Some(m))
                     }
-                } else if rm.modified > l.modified + MTIME_TOLERANCE {
-                    match pull(&r, &remote_path, &local_path, rm.modified).await {
-                        Ok(()) => report.downloaded += 1,
-                        Err(e) => report.errors.push(format!("{}: {e}", l.path)),
-                    }
-                } else {
-                    report.unchanged += 1;
+                    Err(e) => Err(e),
                 }
             }
+            Action::DeleteLocal => {
+                if guarded {
+                    Ok(prev_m)
+                } else {
+                    match tokio::fs::remove_file(&lpath).await {
+                        Ok(()) => {
+                            report.deleted += 1;
+                            Ok(None)
+                        }
+                        Err(e) => Err(err(e)),
+                    }
+                }
+            }
+            Action::DeleteRemote => {
+                if guarded {
+                    Ok(prev_m)
+                } else {
+                    match remote_delete(&r, &rpath).await {
+                        Ok(()) => {
+                            report.deleted += 1;
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            Action::Conflict { local_wins } => {
+                // Nunca se pierde nada: el perdedor queda como copia de conflicto.
+                let loser = conflict_rel(&path, stamp);
+                report.conflicts += 1;
+                if local_wins {
+                    // El remoto pasa a ser la copia de conflicto; el local sobreescribe.
+                    let res = match remote_move(&r, &rpath, &join_rel(&pair.remote, &loser)).await {
+                        Ok(()) => push_retry(&r, &lpath, &rpath).await,
+                        Err(e) => Err(e),
+                    };
+                    res.map(|_| l)
+                } else {
+                    // El local pasa a ser la copia de conflicto; el remoto sobreescribe.
+                    let m = rm.unwrap_or(0);
+                    let res = match tokio::fs::rename(&lpath, local_dir.join(&loser)).await {
+                        Ok(()) => pull_retry(&r, &rpath, &lpath, m).await,
+                        Err(e) => Err(err(e)),
+                    };
+                    res.map(|_| Some(m))
+                }
+            }
+        };
+
+        let keep = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                report.errors.push(format!("{path}: {e}"));
+                prev_m
+            }
+        };
+        if let Some(m) = keep {
+            new_state.insert(path.clone(), m);
         }
+
+        let _ = s.app.emit(
+            "sync-progress",
+            serde_json::json!({ "pair": idx, "done": i + 1, "total": total, "file": path }),
+        );
     }
 
-    // Lo que solo existe en el peer.
-    for (path, rm) in remote_map {
-        match pull(
-            &r,
-            &join_rel(&pair.remote, &path),
-            &local_dir.join(&path),
-            rm.modified,
-        )
-        .await
-        {
-            Ok(()) => report.downloaded += 1,
-            Err(e) => report.errors.push(format!("{path}: {e}")),
-        }
-    }
-
+    s.sync_state.write().unwrap().pairs.insert(key, new_state);
+    let _ = save_sync_state(s);
     Ok(report)
 }
 
@@ -604,8 +946,11 @@ async fn auto_sync(s: Arc<Shared>) {
         tokio::time::sleep(Duration::from_secs(SYNC_INTERVAL_SECS)).await;
         let _guard = s.sync_lock.lock().await;
         let pairs = s.settings.read().unwrap().pairs.clone();
-        for p in pairs {
-            let _ = sync_pair_inner(&s, &p).await;
+        for (i, p) in pairs.iter().enumerate() {
+            if !p.enabled {
+                continue;
+            }
+            let _ = sync_pair_inner(&s, i, p).await;
         }
     }
 }
@@ -621,6 +966,14 @@ fn get_settings(state: State<'_, Arc<Shared>>) -> Settings {
 
 #[tauri::command]
 fn save_settings(state: State<'_, Arc<Shared>>, settings: Settings) -> Result<(), String> {
+    if settings.token.trim().len() < MIN_TOKEN_LEN {
+        return Err(format!(
+            "La clave de emparejamiento debe tener al menos {MIN_TOKEN_LEN} caracteres"
+        ));
+    }
+    if settings.device_name.trim().is_empty() {
+        return Err("Pon un nombre para este dispositivo".into());
+    }
     if let Some(parent) = state.config_path.parent() {
         std::fs::create_dir_all(parent).map_err(err)?;
     }
@@ -636,14 +989,16 @@ fn save_settings(state: State<'_, Arc<Shared>>, settings: Settings) -> Result<()
 #[tauri::command]
 fn list_peers(state: State<'_, Arc<Shared>>) -> Vec<Peer> {
     let n = now();
-    state
+    let mut v: Vec<Peer> = state
         .peers
         .read()
         .unwrap()
         .values()
         .filter(|p| n.saturating_sub(p.seen) <= PEER_TIMEOUT_SECS)
         .cloned()
-        .collect()
+        .collect();
+    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    v
 }
 
 #[tauri::command]
@@ -667,7 +1022,7 @@ async fn upload_file(
 ) -> Result<(), String> {
     let r = remote_for(&state, &peer_id)?;
     let local = PathBuf::from(&local_path);
-    push(&r, &local, &remote_path).await?;
+    push_retry(&r, &local, &remote_path).await?;
     if delete_source {
         tokio::fs::remove_file(&local).await.map_err(err)?;
     }
@@ -684,31 +1039,22 @@ async fn download_file(
     delete_source: bool,
 ) -> Result<(), String> {
     let r = remote_for(&state, &peer_id)?;
-    pull(&r, &remote_path, Path::new(&local_path), 0).await?;
+    pull_retry(&r, &remote_path, Path::new(&local_path), 0).await?;
     if delete_source {
         remote_delete(&r, &remote_path).await?;
     }
     Ok(())
 }
 
-/// Mueve o renombra dentro del dispositivo remoto.
 #[tauri::command]
-async fn remote_move(
+async fn remote_move_path(
     state: State<'_, Arc<Shared>>,
     peer_id: String,
     from: String,
     to: String,
 ) -> Result<(), String> {
     let r = remote_for(&state, &peer_id)?;
-    let resp = client()
-        .post(format!("{}/api/move", r.base))
-        .header(TOKEN_HEADER, &r.token)
-        .json(&serde_json::json!({ "from": from, "to": to }))
-        .send()
-        .await
-        .map_err(err)?;
-    ok(resp).await?;
-    Ok(())
+    remote_move(&r, &from, &to).await
 }
 
 #[tauri::command]
@@ -748,7 +1094,7 @@ async fn sync_now(state: State<'_, Arc<Shared>>, index: usize) -> Result<SyncRep
         .cloned()
         .ok_or("Par no encontrado")?;
     let _guard = state.sync_lock.lock().await;
-    sync_pair_inner(&state, &pair).await
+    sync_pair_inner(&state, index, &pair).await
 }
 
 /// Ruta de la carpeta elegida en el selector. En escritorio usa el diálogo nativo.
@@ -781,7 +1127,6 @@ async fn choose_folder(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 /// Convierte content://…/tree/primary%3ADocuments%2FELink en /storage/emulated/0/Documents/ELink.
-/// Solo funciona para almacenamiento principal o tarjetas SD con acceso a todos los archivos.
 #[cfg_attr(desktop, allow(dead_code))]
 fn tree_uri_to_path(uri: &str) -> Result<String, String> {
     let encoded = uri
@@ -866,7 +1211,7 @@ async fn install_update(app: tauri::AppHandle) -> Result<String, String> {
     Ok(version)
 }
 
-/// Android: consulta la última release de GitHub y compara versiones.
+/// Android: consulta la última release pública de GitHub y compara versiones.
 #[cfg(mobile)]
 async fn latest_android_release() -> Result<Option<(String, String)>, String> {
     let resp = client()
@@ -885,9 +1230,9 @@ async fn latest_android_release() -> Result<Option<(String, String)>, String> {
     let url = rel["assets"]
         .as_array()
         .and_then(|assets| {
-            assets.iter().find(|a| {
-                a["name"].as_str().map_or(false, |n| n.ends_with("-android.apk"))
-            })
+            assets
+                .iter()
+                .find(|a| a["name"].as_str().map_or(false, |n| n.ends_with("-android.apk")))
         })
         .and_then(|a| a["browser_download_url"].as_str())
         .ok_or("La release no tiene APK de Android")?;
@@ -947,12 +1292,13 @@ pub fn run() {
             let dir = app.path().app_config_dir()?;
             std::fs::create_dir_all(&dir)?;
             let config_path = dir.join("settings.json");
+            let state_path = dir.join("sync-state.json");
 
             let mut settings: Settings = std::fs::read_to_string(&config_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-            if settings.token.is_empty() {
+            if settings.token.len() < MIN_TOKEN_LEN {
                 settings.token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
             }
             if settings.device_name.is_empty() {
@@ -968,8 +1314,11 @@ pub fn run() {
                 id: Uuid::new_v4().simple().to_string(),
                 settings: RwLock::new(settings),
                 config_path,
+                sync_state: RwLock::new(load_sync_state(&state_path)),
+                state_path,
                 peers: RwLock::new(HashMap::new()),
                 sync_lock: tokio::sync::Mutex::new(()),
+                app: app.handle().clone(),
             });
 
             app.manage(shared.clone());
@@ -985,7 +1334,7 @@ pub fn run() {
             remote_list,
             upload_file,
             download_file,
-            remote_move,
+            remote_move_path,
             remote_delete_path,
             local_list,
             local_delete,
@@ -1032,9 +1381,68 @@ mod tests {
         std::fs::create_dir_all(dir.join("a/b")).unwrap();
         std::fs::write(dir.join("a/b/c.txt"), b"hola").unwrap();
         std::fs::write(dir.join("top.txt"), b"x").unwrap();
+        std::fs::write(dir.join("top.txt.elink-tmp"), b"x").unwrap();
         let mut paths: Vec<String> = walk(&dir).into_iter().map(|e| e.path).collect();
         paths.sort();
         assert_eq!(paths, vec!["a/b/c.txt".to_string(), "top.txt".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signature_depends_on_all_fields() {
+        let a = sign("clave-secreta-123456", "GET", "/api/list?path=Fotos", 1000);
+        assert_eq!(a, sign("clave-secreta-123456", "GET", "/api/list?path=Fotos", 1000));
+        assert_ne!(a, sign("otra-clave-1234567890", "GET", "/api/list?path=Fotos", 1000));
+        assert_ne!(a, sign("clave-secreta-123456", "PUT", "/api/list?path=Fotos", 1000));
+        assert_ne!(a, sign("clave-secreta-123456", "GET", "/api/list?path=Otra", 1000));
+        assert_ne!(a, sign("clave-secreta-123456", "GET", "/api/list?path=Fotos", 1001));
+    }
+
+    #[test]
+    fn ct_eq_works() {
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
+        assert!(!ct_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn decide_new_and_unchanged() {
+        assert_eq!(decide(Some(10), Some(10), None), Action::Nothing);
+        assert_eq!(decide(Some(10), None, None), Action::Push);
+        assert_eq!(decide(None, Some(10), None), Action::Pull);
+        assert_eq!(decide(None, None, Some(10)), Action::Nothing);
+    }
+
+    #[test]
+    fn decide_propagates_deletes_only_when_unchanged() {
+        // Local sin cambios desde el último sync y el remoto lo borró → borrar local.
+        assert_eq!(decide(Some(50), None, Some(50)), Action::DeleteLocal);
+        // Local modificado y remoto borrado → conservar y subir.
+        assert_eq!(decide(Some(200), None, Some(50)), Action::Push);
+        assert_eq!(decide(None, Some(50), Some(50)), Action::DeleteRemote);
+        assert_eq!(decide(None, Some(200), Some(50)), Action::Pull);
+    }
+
+    #[test]
+    fn decide_newer_wins_and_conflicts() {
+        assert_eq!(decide(Some(200), Some(100), Some(100)), Action::Push);
+        assert_eq!(decide(Some(100), Some(200), Some(100)), Action::Pull);
+        assert_eq!(
+            decide(Some(300), Some(200), Some(100)),
+            Action::Conflict { local_wins: true }
+        );
+        assert_eq!(
+            decide(Some(200), Some(300), Some(100)),
+            Action::Conflict { local_wins: false }
+        );
+        // Primera vez con ambos lados distintos: gana el más reciente sin conflicto.
+        assert_eq!(decide(Some(300), Some(100), None), Action::Push);
+    }
+
+    #[test]
+    fn conflict_names_keep_extension() {
+        assert_eq!(conflict_rel("foto.jpg", 42), "foto (conflicto 42).jpg");
+        assert_eq!(conflict_rel("Fotos/2026/a.b.png", 7), "Fotos/2026/a.b (conflicto 7).png");
+        assert_eq!(conflict_rel("LEEME", 1), "LEEME (conflicto 1)");
     }
 }

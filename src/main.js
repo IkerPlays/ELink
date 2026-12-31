@@ -535,13 +535,26 @@ function renderPairs() {
     return;
   }
   pairs.forEach((p, i) => {
-    const li = el("li");
+    const li = el("li", "", p.enabled === false ? "pair off" : "pair");
     const info = el("div", "", "info");
+    const last = lastResult(i);
     info.append(
       el("strong", p.local),
-      el("small", `⇄ ${peerName(p.peer_id)} : /${p.remote || "(compartida)"}`)
+      el("small", `⇄ ${peerName(p.peer_id)} : /${p.remote || "(compartida)"}`),
+      el("small", last ? last : "Aún no se ha sincronizado", "muted")
     );
+    const prog = el("div", "", "progress");
+    prog.id = `prog-${i}`;
+    prog.hidden = true;
+    prog.append(el("div", "", "bar"));
+    info.appendChild(prog);
+
     const acts = el("div", "", "acts");
+    const toggle = el("button", p.enabled === false ? "Activar" : "Pausar", "small ghost");
+    toggle.onclick = () => {
+      const pairs2 = state.settings.pairs.map((x, j) => (j === i ? { ...x, enabled: x.enabled === false } : x));
+      savePairs(pairs2, p.enabled === false ? "Sincronización activada" : "Sincronización pausada");
+    };
     const sync = el("button", "Sincronizar", "small");
     sync.onclick = () => syncOne(i);
     const rm = el("button", "Quitar", "small ghost");
@@ -551,23 +564,64 @@ function renderPairs() {
       const pairs2 = state.settings.pairs.filter((_, j) => j !== i);
       await savePairs(pairs2, "Sincronización quitada");
     };
-    acts.append(sync, rm);
+    acts.append(toggle, sync, rm);
     li.append(info, acts);
     ul.appendChild(li);
   });
 }
 
+// Resultado de la última sincronización de cada par (se guarda en el navegador).
+function lastResult(i) {
+  try {
+    const r = JSON.parse(localStorage.getItem(`elink.last.${i}`) || "null");
+    if (!r) return "";
+    const when = new Date(r.at).toLocaleString();
+    return `Última sync ${when}: ↑${r.uploaded} ↓${r.downloaded} ✕${r.deleted} ⚠${r.conflicts}`;
+  } catch {
+    return "";
+  }
+}
+
+function saveLastResult(i, r) {
+  localStorage.setItem(`elink.last.${i}`, JSON.stringify({ at: Date.now(), ...r }));
+}
+
+// Barra de progreso: el backend emite "sync-progress" por cada archivo.
+function showProgress(i, done, total) {
+  const box = $(`prog-${i}`);
+  if (!box) return;
+  box.hidden = false;
+  box.firstChild.style.width = total ? `${Math.round((done / total) * 100)}%` : "100%";
+  if (done >= total) setTimeout(() => (box.hidden = true), 600);
+}
+
+if (window.__TAURI__ && window.__TAURI__.event) {
+  window.__TAURI__.event.listen("sync-progress", (e) => {
+    const { pair, done, total } = e.payload;
+    showProgress(pair, done, total);
+  });
+}
+
 async function syncOne(i) {
+  const pairs = (state.settings && state.settings.pairs) || [];
+  if (pairs[i] && pairs[i].enabled === false) return toast("Esta sincronización está pausada", "err");
   const r = await call("sync_now", { index: i });
   if (!r) return;
-  const extra = r.errors.length ? ` · ${r.errors.length} error(es)` : "";
-  toast(`↑${r.uploaded}  ↓${r.downloaded}  =${r.unchanged}${extra}`, r.errors.length ? "err" : "ok");
+  saveLastResult(i, r);
+  renderPairs();
+  const parts = [`↑${r.uploaded}`, `↓${r.downloaded}`, `✕${r.deleted}`, `=${r.unchanged}`];
+  if (r.conflicts) parts.push(`⚠ ${r.conflicts} conflicto(s)`);
+  if (r.guarded) parts.push("protección activada");
+  if (r.errors.length) parts.push(`${r.errors.length} error(es)`);
+  toast(parts.join("  "), r.errors.length || r.guarded ? "err" : "ok");
 }
 
 $("syncAll").onclick = async () => {
   const pairs = (state.settings && state.settings.pairs) || [];
   if (!pairs.length) return toast("No hay carpetas que sincronizar", "err");
-  for (let i = 0; i < pairs.length; i++) await syncOne(i);
+  for (let i = 0; i < pairs.length; i++) {
+    if (pairs[i].enabled !== false) await syncOne(i);
+  }
 };
 
 async function savePairs(pairs, okMsg) {
@@ -595,7 +649,7 @@ $("addPair").onclick = async () => {
   if (!local) return toast("Elige la carpeta de este dispositivo", "err");
   const dup = state.settings.pairs.some((p) => p.peer_id === peer && p.local === local && p.remote === remote);
   if (dup) return toast("Esa sincronización ya existe", "err");
-  await savePairs([...state.settings.pairs, { peer_id: peer, local, remote }], "Sincronización añadida");
+  await savePairs([...state.settings.pairs, { peer_id: peer, local, remote, enabled: true }], "Sincronización añadida");
   state.pairLocal = "";
   $("pairLocalShow").textContent = "Ninguna elegida";
   $("pairRemote").value = "";
