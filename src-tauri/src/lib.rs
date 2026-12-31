@@ -12,7 +12,6 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State};
 use tokio::net::UdpSocket;
@@ -114,6 +113,14 @@ fn mtime_secs(m: &std::fs::Metadata) -> u64 {
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Fija la fecha de modificación (para que la sync compare bien).
+fn set_mtime(p: &Path, secs: u64) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(p) {
+        let t = UNIX_EPOCH + Duration::from_secs(secs);
+        let _ = f.set_times(std::fs::FileTimes::new().set_modified(t));
+    }
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -288,7 +295,7 @@ async fn api_put_file(
     }
     tokio::fs::write(&p, &body).await.map_err(io)?;
     if q.modified > 0 {
-        let _ = filetime::set_file_mtime(&p, FileTime::from_unix_time(q.modified as i64, 0));
+        set_mtime(&p, q.modified);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -486,7 +493,7 @@ async fn pull(r: &Remote, remote_rel: &str, local: &Path, modified: u64) -> Resu
     }
     tokio::fs::write(local, &bytes).await.map_err(err)?;
     if modified > 0 {
-        let _ = filetime::set_file_mtime(local, FileTime::from_unix_time(modified as i64, 0));
+        set_mtime(local, modified);
     }
     Ok(())
 }
@@ -857,4 +864,41 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running ELink");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_join_rejects_parent_dirs() {
+        assert!(safe_join("/srv/share", "../etc/passwd").is_err());
+        assert!(safe_join("/srv/share", "a/../../b").is_err());
+        assert!(safe_join("", "a").is_err());
+    }
+
+    #[test]
+    fn safe_join_keeps_inside_root() {
+        let p = safe_join("/srv/share", "Fotos/2026/x.jpg").unwrap();
+        assert_eq!(p, PathBuf::from("/srv/share/Fotos/2026/x.jpg"));
+        assert_eq!(safe_join("/srv/share", "").unwrap(), PathBuf::from("/srv/share"));
+    }
+
+    #[test]
+    fn join_rel_handles_empty_base() {
+        assert_eq!(join_rel("", "a.txt"), "a.txt");
+        assert_eq!(join_rel("/Fotos/", "a.txt"), "Fotos/a.txt");
+    }
+
+    #[test]
+    fn walk_lists_nested_files_with_slashes() {
+        let dir = std::env::temp_dir().join(format!("elink-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/c.txt"), b"hola").unwrap();
+        std::fs::write(dir.join("top.txt"), b"x").unwrap();
+        let mut paths: Vec<String> = walk(&dir).into_iter().map(|e| e.path).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["a/b/c.txt".to_string(), "top.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   desktop:
     name: Desktop (${{ matrix.os }})
@@ -24,11 +28,11 @@ jobs:
           node-version: 20
           cache: npm
 
-      - name: Instalar dependencias de Linux
+      - name: Dependencias de Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libxdo-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -36,12 +40,7 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - run: npm install
-
-      - name: Generar iconos (si existe app-icon.png)
-        shell: bash
-        run: |
-          if [ -f app-icon.png ]; then npx tauri icon app-icon.png; fi
+      - run: npm ci
 
       - name: Publicar release y latest.json del autoupdater
         uses: tauri-apps/tauri-action@v0
@@ -52,7 +51,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "ELink ${{ github.ref_name }}"
-          releaseBody: "Cambios de esta versión en el historial de commits."
+          releaseBody: "Versión ${{ github.ref_name }} de ELink. Ver los commits desde la versión anterior."
           releaseDraft: false
           prerelease: false
           tauriScript: npm run tauri
@@ -61,6 +60,7 @@ jobs:
 
   android:
     name: Android APK (release)
+    needs: desktop
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,7 +83,7 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - run: npm install
+      - run: npm ci
 
       - name: Preparar NDK
         run: |
@@ -93,16 +93,19 @@ jobs:
       - name: Generar proyecto Android
         run: npx tauri android init
 
-      - name: Permitir HTTP en la LAN
-        run: |
-          sed -i 's/<application/<application android:usesCleartextTraffic="true"/' src-tauri/gen/android/app/src/main/AndroidManifest.xml
+      - name: Parchear proyecto Android y firma
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: bash scripts/patch-android.sh
 
-      - name: Compilar APK release (sin firmar)
+      - name: Compilar APK release
         run: npx tauri android build --apk
 
       - name: Adjuntar APK al release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          files: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          files: src-tauri/gen/android/app/build/outputs/apk/**/*release*.apk
           fail_on_unmatched_files: true

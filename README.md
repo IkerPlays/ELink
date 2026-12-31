@@ -32,7 +32,7 @@ npm install
 npm run tauri dev
 ```
 
-Para Android: `npx tauri android init` y luego `npx tauri android dev` (necesitas Android Studio, SDK y NDK).
+Para Android: `npx tauri android init && bash scripts/patch-android.sh` y luego `npx tauri android dev` (necesitas Android Studio, SDK y NDK).
 
 ## Emparejar dos dispositivos
 
@@ -46,20 +46,27 @@ Para Android: `npx tauri android init` y luego `npx tauri android dev` (necesita
 - Solo funciona en la misma LAN. Sin VPN ni relay.
 - En Android la carpeta compartida por defecto está dentro de la app. Para acceder a `Download/` u otras carpetas públicas hará falta permiso de almacenamiento completo (`MANAGE_EXTERNAL_STORAGE`) o SAF, que todavía no está implementado.
 - La sincronización no propaga borrados; solo copia y sobrescribe por fecha de modificación.
-- El APK de release sale **sin firmar**. Para instalarlo hay que firmarlo (keystore y `apksigner`).
+- El APK de release va firmado si están los secrets de Android; si no, sale sin firmar.
 - Windows puede pedir permiso de firewall la primera vez.
 
-## Configuración de releases y autoupdater (una sola vez)
+## Secrets de GitHub (ya generados)
 
-1. Genera el par de claves del updater:
-   ```bash
-   npx tauri signer generate -w ~/.tauri/elink.key
-   ```
-2. Pega la **clave pública** en `src-tauri/tauri.conf.json` → `plugins.updater.pubkey` (sustituye `REEMPLAZAR_CON_LA_CLAVE_PUBLICA_DE_tauri_signer_generate`).
-3. En GitHub → Settings → Secrets and variables → Actions, añade:
-   - `TAURI_SIGNING_PRIVATE_KEY` (contenido de `elink.key`)
-   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (la contraseña que pusiste al generarla)
-4. Añade un icono: pon un `app-icon.png` (1024×1024) en la raíz y los workflows generan todos los tamaños con `tauri icon`.
+Las claves están generadas **fuera del repo** en la carpeta de trabajo de Claude, con los valores listos para pegar en
+*Settings → Secrets and variables → Actions*. Nunca se suben al repositorio.
+
+| Secret | Para qué |
+|---|---|
+| `TAURI_SIGNING_PRIVATE_KEY` | firmar las actualizaciones del autoupdater (desktop) |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | contraseña de esa clave |
+| `ANDROID_KEYSTORE_BASE64` | keystore de firma del APK (en base64) |
+| `ANDROID_KEYSTORE_PASSWORD` | contraseña del keystore |
+| `ANDROID_KEY_ALIAS` | alias de la clave (`elink`) |
+| `ANDROID_KEY_PASSWORD` | contraseña de la clave (opcional: el workflow usa la del keystore) |
+
+La clave **pública** del updater ya está en `src-tauri/tauri.conf.json`.
+**Guarda el keystore y sus contraseñas en un sitio seguro:** si los pierdes, no podrás publicar actualizaciones a quien ya tenga la app firmada con ellos.
+
+Iconos: `app-icon.png` (1024×1024) y `src-tauri/icons/` ya están generados. Para cambiarlo: `npx tauri icon app-icon.png`.
 
 ## Publicar una versión
 
