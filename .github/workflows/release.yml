@@ -1,7 +1,13 @@
 name: Release
 
+# Se publica sola:
+#  - en cada push a main, si la versión de package.json todavía no tiene release (vX.Y.Z)
+#  - al empujar un tag v* (o manualmente con workflow_dispatch)
+# Si la release ya existe, no hace nada.
+
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -13,8 +19,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  version:
+    name: Comprobar versión
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      needed: ${{ steps.v.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Calcular tag y ver si hace falta release
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION=$(node -p "require('./package.json').version")
+            TAG="v${VERSION}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "La release ${TAG} ya existe"
+          else
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            echo "Se creará la release ${TAG}"
+          fi
+
   desktop:
     name: Desktop (${{ matrix.os }})
+    needs: version
+    if: needs.version.outputs.needed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -49,9 +86,9 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "ELink ${{ github.ref_name }}"
-          releaseBody: "Versión ${{ github.ref_name }} de ELink. Ver los commits desde la versión anterior."
+          tagName: ${{ needs.version.outputs.tag }}
+          releaseName: "ELink ${{ needs.version.outputs.tag }}"
+          releaseBody: "ELink ${{ needs.version.outputs.tag }}. Cambios en el historial de commits."
           releaseDraft: false
           prerelease: false
           tauriScript: npm run tauri
@@ -60,7 +97,8 @@ jobs:
 
   android:
     name: Android APK (release)
-    needs: desktop
+    needs: [version, desktop]
+    if: needs.version.outputs.needed == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -106,6 +144,6 @@ jobs:
       - name: Adjuntar APK al release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ needs.version.outputs.tag }}
           files: src-tauri/gen/android/app/build/outputs/apk/**/*release*.apk
           fail_on_unmatched_files: true
