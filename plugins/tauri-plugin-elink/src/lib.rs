@@ -71,6 +71,35 @@ pub fn install_apk<R: Runtime>(app: &AppHandle<R>, url: &str) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
+#[cfg(target_os = "android")]
+pub fn local_network_status<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
+    let h = &app.state::<Elink<R>>().0;
+    let r: GrantedResp = h
+        .run_mobile_plugin("localNetworkStatus", serde_json::json!({}))
+        .map_err(|e| e.to_string())?;
+    Ok(r.granted)
+}
+
+/// Pide el permiso de red local (popup del sistema). Devuelve si quedó concedido.
+#[cfg(target_os = "android")]
+pub fn request_local_network<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
+    let h = &app.state::<Elink<R>>().0;
+    let r: GrantedResp = h
+        .run_mobile_plugin("requestLocalNetwork", serde_json::json!({}))
+        .map_err(|e| e.to_string())?;
+    Ok(r.granted)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn local_network_status<R: Runtime>(_app: &AppHandle<R>) -> Result<bool, String> {
+    Ok(true)
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn request_local_network<R: Runtime>(_app: &AppHandle<R>) -> Result<bool, String> {
+    Ok(true)
+}
+
 #[cfg(not(target_os = "android"))]
 pub fn pick_folder<R: Runtime>(_app: &AppHandle<R>) -> Result<String, String> {
     Err("Solo disponible en Android".into())

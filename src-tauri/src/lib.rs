@@ -1433,6 +1433,16 @@ fn storage_access_status(app: tauri::AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn local_network_status(app: tauri::AppHandle) -> Result<bool, String> {
+    tauri_plugin_elink::local_network_status(&app)
+}
+
+#[tauri::command]
+fn request_local_network(app: tauri::AppHandle) -> Result<bool, String> {
+    tauri_plugin_elink::request_local_network(&app)
+}
+
+#[tauri::command]
 fn request_storage_access(app: tauri::AppHandle) -> Result<(), String> {
     tauri_plugin_elink::request_all_files_access(&app)
 }
@@ -1610,6 +1620,8 @@ pub fn run() {
             default_local_dir,
             storage_access_status,
             request_storage_access,
+            local_network_status,
+            request_local_network,
             check_update,
             install_update,
         ])

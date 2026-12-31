@@ -8,8 +8,12 @@ import android.os.Environment
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
 import androidx.core.content.FileProvider
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
@@ -18,8 +22,45 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
-@TauriPlugin
+/** Android 17 (API 37) bloquea la red local por defecto: hace falta este permiso en tiempo de ejecución. */
+private const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+private const val LOCAL_NETWORK_API = 37
+
+@TauriPlugin(
+    permissions = [Permission(strings = [LOCAL_NETWORK], alias = "localNetwork")]
+)
 class ElinkPlugin(private val activity: Activity) : Plugin(activity) {
+
+    private fun localNetworkGranted(): Boolean =
+        Build.VERSION.SDK_INT < LOCAL_NETWORK_API ||
+            ContextCompat.checkSelfPermission(activity, LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+
+    /** ¿Tiene ELink permiso para hablar con dispositivos de la red local? */
+    @Command
+    fun localNetworkStatus(invoke: Invoke) {
+        val obj = JSObject()
+        obj.put("granted", localNetworkGranted())
+        invoke.resolve(obj)
+    }
+
+    /** Muestra el popup del sistema para permitir la red local. */
+    @Command
+    fun requestLocalNetwork(invoke: Invoke) {
+        if (localNetworkGranted()) {
+            val obj = JSObject()
+            obj.put("granted", true)
+            invoke.resolve(obj)
+            return
+        }
+        requestPermissionForAlias("localNetwork", invoke, "localNetworkResult")
+    }
+
+    @PermissionCallback
+    fun localNetworkResult(invoke: Invoke) {
+        val obj = JSObject()
+        obj.put("granted", localNetworkGranted())
+        invoke.resolve(obj)
+    }
 
     /** Abre el selector de carpetas del sistema (SAF). Devuelve la URI del árbol. */
     @Command

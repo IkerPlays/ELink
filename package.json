@@ -1,6 +1,6 @@
 {
   "name": "elink",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "private": true,
   "description": "ELink: comparte y sincroniza archivos entre PC y Android",
   "scripts": {

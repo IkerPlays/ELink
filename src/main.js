@@ -258,6 +258,19 @@ $("grantStorage").onclick = async () => {
   if (ok !== undefined) toast("Activa el permiso y vuelve a ELink");
 };
 
+// Android 17+: la red local está bloqueada hasta que el usuario concede el permiso.
+async function ensureLocalNetwork() {
+  if (!state.isMobile) return;
+  const granted = await invoke("local_network_status").catch(() => true);
+  if (granted) return;
+  const r = await invoke("request_local_network").catch((e) => {
+    toast(errText(e), "err");
+    return false;
+  });
+  if (r === true) toast("Red local permitida", "ok");
+  else if (r === false) toast("Sin permiso de red local no se puede conectar con el PC. Pulsa «Permitir red local».", "err");
+}
+
 // ---------- conexión por IP y diagnóstico ----------
 
 function renderManual() {
@@ -298,6 +311,8 @@ $("addManual").onclick = async () => {
   renderManual();
   refreshPeers();
 };
+
+$("allowLocal").onclick = ensureLocalNetwork;
 
 $("manualIp").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("addManual").click();
@@ -727,6 +742,7 @@ $("addPair").onclick = async () => {
 async function init() {
   await loadSettings();
   renderManual();
+  await ensureLocalNetwork();
   const v = await call("app_version");
   if (v) {
     $("versionText").textContent = v;
